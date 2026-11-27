@@ -1,0 +1,8 @@
+[package]
+name = "worldgen"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+fastnoise-lite = { version = "1.1.1", features = ["f64"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
