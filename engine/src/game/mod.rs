@@ -10,17 +10,17 @@ use worldgen::{
 };
 
 use crate::{
-    camera::Camera,
-    chunk::{BlockId, CHUNK_X, CHUNK_Y, CHUNK_Z, ChunkPos},
-    daylight::TimeOfDay,
-    frustum::Frustum,
-    gen_scheduler::GenScheduler,
-    input::{InputState, Key, MouseButton},
-    light_scheduler::LightScheduler,
+    game::camera::Camera,
+    world::chunk::{BlockId, CHUNK_X, CHUNK_Y, CHUNK_Z, ChunkPos},
+    world::daylight::TimeOfDay,
+    render::frustum::Frustum,
+    world::generation::GenScheduler,
+    platform::input::{InputState, Key, MouseButton},
+    world::light_scheduler::LightScheduler,
     meshing::{MeshJob, MeshScheduler},
     platform::WindowInfo,
-    raycast::{RayHit, raycast},
-    snapshot::{FogSnapshot, FrameSnapshot, HudSnapshot, MeshUpdate},
+    world::raycast::{RayHit, raycast},
+    world::snapshot::{FogSnapshot, FrameSnapshot, HudSnapshot, MeshUpdate},
     world::{World, generate_chunk, split_world_pos},
 };
 
@@ -552,7 +552,7 @@ impl Game {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chunk::Chunk;
+    use crate::world::chunk::Chunk;
     use std::f32::consts::FRAC_PI_2;
 
     const LOAD_SIDE: i32 = 2 * LOAD_RADIUS + 1;

@@ -9,10 +9,10 @@ use winit::{
 };
 
 use crate::{
-    frame_stats::FrameStats,
+    platform::frame_stats::FrameStats,
     game::Game,
     platform::{Platform, PlatformEvent},
-    renderer::Renderer,
+    render::Renderer,
 };
 
 /// Adds one frame's time to the simulation clock and returns how many fixed ticks to run.

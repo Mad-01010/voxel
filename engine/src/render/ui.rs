@@ -1,7 +1,7 @@
 //! Draws the HUD quads from [`crate::ui`]. Owns one pipeline and one vertex buffer,
 //! and knows nothing about what the quads mean.
 
-use crate::{depth::DEPTH_FORMAT, ui::UiVertex};
+use crate::{render::depth::DEPTH_FORMAT, ui::UiVertex};
 
 /// The most vertices one frame's HUD may have. A hotbar is a few dozen quads, so this
 /// is generous. Extra vertices are dropped, a whole quad at a time.

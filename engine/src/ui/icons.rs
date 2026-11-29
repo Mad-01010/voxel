@@ -1,8 +1,8 @@
 //! How blocks are drawn in the HUD. Bridges the world's block appearance
-//! ([`crate::appearance`]) and the HUD layout ([`crate::ui`]), which don't know about
+//! ([`crate::blocks::appearance`]) and the HUD layout ([`crate::ui`]), which don't know about
 //! each other.
 
-use crate::{appearance::face_look, chunk::BlockId, mesh::Face, ui::Icon};
+use crate::{blocks::appearance::face_look, world::chunk::BlockId, meshing::mesh::Face, ui::Icon};
 
 /// The colour tinted icons are multiplied by, as linear RGB: a mild green.
 ///
@@ -34,7 +34,7 @@ pub fn block_icon(block: BlockId) -> Icon {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::texture::TextureId;
+    use crate::render::texture::TextureId;
 
     /// A plain block shows its own texture, untinted.
     #[test]

@@ -15,7 +15,7 @@ use winit::{
     window::{CursorGrabMode, Window},
 };
 
-use crate::input::{InputState, Key};
+use crate::platform::input::{InputState, Key};
 
 /// Converts a scroll event to the game's units: one wheel notch is 1.0.
 ///
@@ -29,13 +29,13 @@ fn scroll_amount(delta: &MouseScrollDelta) -> f32 {
     }
 }
 
-/// Maps a mouse button to the game's own [`crate::input::MouseButton`].
+/// Maps a mouse button to the game's own [`crate::platform::input::MouseButton`].
 ///
 /// * `button`: The button from `winit`.
 ///
 /// Returns `None` for buttons the game doesn't use (back, forward, and extras).
-fn map_button(button: winit::event::MouseButton) -> Option<crate::input::MouseButton> {
-    use crate::input::MouseButton as Game;
+fn map_button(button: winit::event::MouseButton) -> Option<crate::platform::input::MouseButton> {
+    use crate::platform::input::MouseButton as Game;
     use winit::event::MouseButton as Winit;
     match button {
         Winit::Left => Some(Game::Left),
@@ -358,7 +358,7 @@ mod tests {
 
     #[test]
     fn the_three_main_mouse_buttons_are_mapped_and_extras_ignored() {
-        use crate::input::MouseButton as Game;
+        use crate::platform::input::MouseButton as Game;
         use winit::event::MouseButton as Winit;
         assert_eq!(map_button(Winit::Left), Some(Game::Left));
         assert_eq!(map_button(Winit::Right), Some(Game::Right));

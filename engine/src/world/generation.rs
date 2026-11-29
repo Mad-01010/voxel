@@ -30,7 +30,7 @@ use worldgen::features::{Placements, neighbourhood};
 use worldgen::fill::{ChunkGenerator, TerrainChunk};
 
 use crate::{
-    chunk::{Chunk, ChunkPos},
+    world::chunk::{Chunk, ChunkPos},
     world::chunk_from_terrain,
 };
 
@@ -241,7 +241,7 @@ impl GenScheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chunk::{BlockId, CHUNK_X, CHUNK_Y, CHUNK_Z};
+    use crate::world::chunk::{BlockId, CHUNK_X, CHUNK_Y, CHUNK_Z};
     use crate::world::generate_chunk;
     use std::time::{Duration, Instant};
 

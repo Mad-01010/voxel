@@ -16,12 +16,12 @@ use std::{
 };
 
 #[cfg(test)]
-use crate::light::{DIRS, spread};
+use crate::world::light::{DIRS, spread};
 use crate::{
-    chunk::{BlockId, CHUNK_X, CHUNK_Y, CHUNK_Z, Chunk, ChunkPos},
-    light::{Channel, ChunkLight, LightGrid, MAX_LIGHT, chunks_affected_by, relight_cell},
-    light_scheduler::{ChunkSnapshot, LightJob, LightResult, neighbour_index},
-    mesh_input::MeshInput,
+    world::chunk::{BlockId, CHUNK_X, CHUNK_Y, CHUNK_Z, Chunk, ChunkPos},
+    world::light::{Channel, ChunkLight, LightGrid, MAX_LIGHT, chunks_affected_by, relight_cell},
+    world::light_scheduler::{ChunkSnapshot, LightJob, LightResult, neighbour_index},
+    meshing::mesh_input::MeshInput,
 };
 use worldgen::fill::{ChunkGenerator, TerrainBlock, TerrainChunk};
 
@@ -749,7 +749,7 @@ impl World {
         let Some(job) = self.light_job(pos) else {
             return;
         };
-        let result = crate::light_scheduler::run_light_job(job);
+        let result = crate::world::light_scheduler::run_light_job(job);
         self.apply_light_result(result);
     }
 }
@@ -757,7 +757,7 @@ impl World {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::light::MAX_LIGHT;
+    use crate::world::light::MAX_LIGHT;
 
     // ---- helpers ----
 
@@ -1387,7 +1387,7 @@ mod tests {
         let mut w = World::new();
         w.insert_chunk([0, 0, 0], lamp_chunk());
         w.insert_chunk([1, 0, 0], Chunk::new());
-        let result = crate::light_scheduler::run_light_job(w.light_job([0, 0, 0]).unwrap());
+        let result = crate::world::light_scheduler::run_light_job(w.light_job([0, 0, 0]).unwrap());
 
         w.remove_chunk([1, 0, 0]);
         w.take_dirty();

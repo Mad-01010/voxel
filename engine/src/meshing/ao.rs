@@ -1,4 +1,4 @@
-use crate::mesh::Face;
+use crate::meshing::mesh::Face;
 
 /// Calculates the ambient occlusion (AO) level for a voxel mesh vertex.
 ///

@@ -4,7 +4,7 @@
 pub mod icons;
 pub mod outline;
 
-use crate::{chunk::BlockId, snapshot::HudSnapshot};
+use crate::{world::chunk::BlockId, world::snapshot::HudSnapshot};
 
 /// The texture layer meaning "no texture: draw the colour as it is".
 pub const SOLID: u32 = u32::MAX;

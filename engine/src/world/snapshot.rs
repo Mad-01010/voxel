@@ -3,8 +3,8 @@
 //! needs only this module's types, and the game never sees wgpu.
 
 use crate::{
-    chunk::{BlockId, ChunkPos},
-    mesh::{ChunkMesh, MeshData},
+    world::chunk::{BlockId, ChunkPos},
+    meshing::mesh::{ChunkMesh, MeshData},
 };
 
 /// Everything the renderer needs to draw one frame.

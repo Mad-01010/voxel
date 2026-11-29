@@ -6,7 +6,7 @@
 use cgmath::{Matrix4, SquareMatrix};
 use wgpu::util::DeviceExt;
 
-use crate::depth::DEPTH_FORMAT;
+use crate::render::depth::DEPTH_FORMAT;
 
 /// The sun image, compiled into the binary. The path is relative to this file.
 const SUN_PNG: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/textures/sun.png"));

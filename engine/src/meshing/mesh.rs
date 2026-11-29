@@ -1,4 +1,4 @@
-use crate::vertex::Vertex;
+use crate::render::vertex::Vertex;
 
 /// The raw geometry of one mesh, ready to upload to the GPU: four vertices per quad.
 ///

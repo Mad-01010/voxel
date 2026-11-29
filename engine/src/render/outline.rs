@@ -1,7 +1,7 @@
 //! Draws the wireframe around the targeted block. Owns its pipeline and one small
 //! vertex buffer; knows nothing about the world, only a block position.
 
-use crate::{depth::DEPTH_FORMAT, outline::outline_vertices};
+use crate::{render::depth::DEPTH_FORMAT, ui::outline::outline_vertices};
 
 const VERTEX_COUNT: u32 = 24; // 12 edges x 2 ends
 const ATTRIBS: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![0 => Float32x3];

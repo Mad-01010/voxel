@@ -2,9 +2,9 @@
 //! ready to upload to the GPU as one array. No wgpu here: it produces plain bytes
 //! and the sizes needed to interpret them.
 
-use crate::mipmaps::mip_chain;
-use crate::plants::table::PLANT_TEXTURES;
-use crate::texture::{TEXTURE_COUNT, TEXTURE_SIZE, TextureId};
+use crate::render::mipmaps::mip_chain;
+use crate::blocks::plants::table::PLANT_TEXTURES;
+use crate::render::texture::{TEXTURE_COUNT, TEXTURE_SIZE, TextureId};
 
 /// Builds the rock texture table from a list of rock names: for each, its raw and
 /// gravel PNGs (`rock/raw/<name>.png`, `rock/gravel/<name>.png`). Also returns the
@@ -588,7 +588,7 @@ mod tests {
     fn large_plant_textures_are_cut_into_tiles_not_shrunk() {
         // Each of heather's tiles is the matching 16x16 square of its 32x32 image, pixel
         // for pixel.
-        let look = crate::plants::look(worldgen::plants::Plant::Heather);
+        let look = crate::blocks::plants::look(worldgen::plants::Plant::Heather);
         let mut checked = 0;
         for &index in look.textures {
             let texture = PLANT_TEXTURES[index as usize];

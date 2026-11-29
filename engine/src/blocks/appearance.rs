@@ -1,10 +1,10 @@
-use crate::chunk::BlockId;
-use crate::light::MAX_LIGHT;
-use crate::mesh::Face;
-use crate::mesher::CornerLight;
-use crate::plants;
-use crate::texture::TextureId;
-use crate::vertex::Vertex;
+use crate::world::chunk::BlockId;
+use crate::world::light::MAX_LIGHT;
+use crate::meshing::mesh::Face;
+use crate::meshing::mesher::CornerLight;
+use crate::blocks::plants;
+use crate::render::texture::TextureId;
+use crate::render::vertex::Vertex;
 use worldgen::{
     plants::{GrassHeight, GrassSpecies, Plant},
     rock::RockForm,

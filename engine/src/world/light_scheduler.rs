@@ -14,8 +14,8 @@ use std::{
 };
 
 use crate::{
-    chunk::{CHUNK_X, CHUNK_Y, CHUNK_Z, Chunk, ChunkPos},
-    light::{ChunkLight, LightGrid, LightRegion, chunks_affected_by, relight_region},
+    world::chunk::{CHUNK_X, CHUNK_Y, CHUNK_Z, Chunk, ChunkPos},
+    world::light::{ChunkLight, LightGrid, LightRegion, chunks_affected_by, relight_region},
     world::split_world_pos,
 };
 

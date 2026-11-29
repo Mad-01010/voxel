@@ -37,7 +37,7 @@ pub enum Model {
     /// the block are hidden by an opaque neighbour, like a cube's.
     Boxes(&'static [Cuboid]),
     /// A plant's model, baked from TFC's into quads: which one depends on where the plant
-    /// is and the time of year (see `crate::plants`). Never hidden by its neighbours.
+    /// is and the time of year (see `crate::blocks::plants`). Never hidden by its neighbours.
     Plant(Plant),
 }
 
@@ -850,7 +850,7 @@ pub enum BlockId {
     /// cross, nudged off the grid.
     ShortGrass(GrassSpecies, GrassHeight),
     /// A flower, fern or shrub: one of TFC's single-block plants, in cutout quads from its
-    /// own model (see `crate::plants`).
+    /// own model (see `crate::blocks::plants`).
     Plant(Plant),
 }
 
@@ -988,7 +988,7 @@ impl BlockId {
     pub fn offset_xz(self) -> bool {
         match self {
             BlockId::TallGrass | BlockId::ShortGrass(..) => true,
-            BlockId::Plant(plant) => crate::plants::look(plant).offset,
+            BlockId::Plant(plant) => crate::blocks::plants::look(plant).offset,
             _ => false,
         }
     }

@@ -1,12 +1,12 @@
-pub mod sky;
-pub mod outline;
-pub mod ui;
-pub mod vertex;
 pub mod depth;
 pub mod frustum;
+pub mod mipmaps;
+pub mod outline;
+pub mod sky;
 pub mod texture;
 pub mod texture_assets;
-pub mod mipmaps;
+pub mod ui;
+pub mod vertex;
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -14,19 +14,18 @@ use cgmath::SquareMatrix;
 use wgpu::util::DeviceExt;
 use winit::window::Window;
 
-use crate::calendar::TIME_OF_YEAR;
+use crate::world::calendar::TIME_OF_YEAR;
 use crate::{
-    chunk::{CHUNK_X, CHUNK_Y, CHUNK_Z, ChunkPos},
-    depth::{DEPTH_FORMAT, DepthTexture},
-    icons,
-    mesh::{MeshData, quad_indices},
-    outline_renderer::OutlineRenderer,
-    sky_renderer::SkyRenderer,
-    snapshot::{FogSnapshot, FrameSnapshot, MeshUpdate},
-    texture_assets,
+    meshing::mesh::{MeshData, quad_indices},
+    render::depth::{DEPTH_FORMAT, DepthTexture},
+    render::outline::OutlineRenderer,
+    render::sky::SkyRenderer,
+    render::ui::UiRenderer,
+    render::vertex::Vertex,
     ui::hud_vertices,
-    ui_renderer::UiRenderer,
-    vertex::Vertex,
+    ui::icons,
+    world::chunk::{CHUNK_X, CHUNK_Y, CHUNK_Z, ChunkPos},
+    world::snapshot::{FogSnapshot, FrameSnapshot, MeshUpdate},
 };
 
 /// Converts a projection matrix from OpenGL's depth range to wgpu's.

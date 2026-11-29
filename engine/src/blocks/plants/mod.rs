@@ -18,7 +18,7 @@ pub mod table;
 
 use worldgen::plants::Plant;
 
-use crate::{appearance::ColourMap, mesh::Face};
+use crate::{blocks::appearance::ColourMap, meshing::mesh::Face};
 
 /// One of the plant textures: a PNG, and which 16x16 tile of it to use. Most are 16x16,
 /// so tile `[0, 0]` is the whole image. A few of TFC's plants have 32x32 textures (drawn

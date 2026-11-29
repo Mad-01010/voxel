@@ -3,15 +3,15 @@
 use worldgen::{fill::MIN_Y, plants::Plant, trees::forest::temperature_at};
 
 use crate::{
-    ao::{ao_offsets, should_flip, vertex_ao},
-    appearance::Part,
-    calendar::TIME_OF_YEAR,
-    chunk::{BlockId, CHUNK_X, CHUNK_Y, CHUNK_Z, Cuboid, Model, RenderLayer},
-    light::smooth_level,
-    mesh::{ChunkMesh, Face, MeshData},
-    mesh_input::MeshInput,
-    plants::{self, Stage},
-    vertex::Vertex,
+    meshing::ao::{ao_offsets, should_flip, vertex_ao},
+    blocks::appearance::Part,
+    world::calendar::TIME_OF_YEAR,
+    world::chunk::{BlockId, CHUNK_X, CHUNK_Y, CHUNK_Z, Cuboid, Model, RenderLayer},
+    world::light::smooth_level,
+    meshing::mesh::{ChunkMesh, Face, MeshData},
+    meshing::mesh_input::MeshInput,
+    blocks::plants::{self, Stage},
+    render::vertex::Vertex,
 };
 
 /// How high the top layer of water reaches in its cell: 14/16 of a block, as in
@@ -271,7 +271,7 @@ fn quarter_turns([x, y, z]: [i32; 3]) -> u8 {
     (plants::column_hash(x, z ^ y.wrapping_mul(0x01F3_5A27), TURN_SALT) >> 30) as u8
 }
 
-/// Adds a plant's model ([`crate::plants`]): the quads of the model it shows at its
+/// Adds a plant's model ([`crate::blocks::plants`]): the quads of the model it shows at its
 /// position and the time of year, from its cell's corner (nudged, for most plants).
 ///
 /// Which of its models (if it has several) is picked by hashing its column; which
@@ -522,7 +522,7 @@ pub fn build_chunk_mesh(
 #[cfg(test)]
 mod leaf_tests {
     use super::*;
-    use crate::vertex::Vertex;
+    use crate::render::vertex::Vertex;
     use worldgen::wood::{Wood, WoodPart};
 
     /// How many faces the mesher draws for an `n`-cube of oak leaves in mid-air.
@@ -552,7 +552,7 @@ mod leaf_tests {
 #[cfg(test)]
 mod box_tests {
     use super::*;
-    use crate::chunk::{SPIKE_TIP, THIN_SPIKE_TIP};
+    use crate::world::chunk::{SPIKE_TIP, THIN_SPIKE_TIP};
 
     #[test]
     fn a_full_box_is_a_cube() {

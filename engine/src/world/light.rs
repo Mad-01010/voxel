@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 
 use crate::{
-    chunk::{CHUNK_X, CHUNK_Y, CHUNK_Z, ChunkPos},
+    world::chunk::{CHUNK_X, CHUNK_Y, CHUNK_Z, ChunkPos},
     world::split_world_pos,
 };
 

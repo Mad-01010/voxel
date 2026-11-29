@@ -2,7 +2,7 @@
 //! Just identifiers and sizes. Loading the images is `texture_assets`, and which
 //! block uses which texture is `appearance`.
 
-use crate::plants::table::PLANT_TEXTURES;
+use crate::blocks::plants::table::PLANT_TEXTURES;
 use worldgen::{
     ore::Ore,
     plants::{GrassHeight, GrassSpecies},

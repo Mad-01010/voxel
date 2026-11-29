@@ -6,7 +6,7 @@
 #![allow(clippy::approx_constant)]
 
 use super::{Lifecycle, PlantLook, PlantQuad, PlantTexture, q};
-use crate::{appearance::ColourMap, mesh::Face};
+use crate::{blocks::appearance::ColourMap, meshing::mesh::Face};
 
 /// Every plant texture, each once: a plant's `textures` index into this.
 pub static PLANT_TEXTURES: [PlantTexture; 235] = [

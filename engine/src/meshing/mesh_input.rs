@@ -4,7 +4,7 @@
 
 use worldgen::surface::ColumnClimate;
 
-use crate::chunk::{BlockId, CHUNK_X, CHUNK_Y, CHUNK_Z};
+use crate::world::chunk::{BlockId, CHUNK_X, CHUNK_Y, CHUNK_Z};
 
 /// Cells along x in the padded copy: the chunk plus one border cell on each side.
 const PX: usize = CHUNK_X + 2;

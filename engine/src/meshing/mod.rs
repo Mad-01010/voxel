@@ -13,8 +13,8 @@ use std::{
 };
 
 use crate::{
-    appearance::make_vertex, chunk::ChunkPos, mesh::ChunkMesh, mesh_input::MeshInput,
-    mesher::build_chunk_mesh,
+    blocks::appearance::make_vertex, world::chunk::ChunkPos, meshing::mesh::ChunkMesh, meshing::mesh_input::MeshInput,
+    meshing::mesher::build_chunk_mesh,
 };
 
 /// One chunk to mesh, with everything the worker needs, copied out of the world.
