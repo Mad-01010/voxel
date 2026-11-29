@@ -437,6 +437,9 @@ fn base_biome(
         } else {
             RiftValley
         }
+    } else if p.river && tfc_edge > 4 && p.temperature > -16.0 + 0.006 * p.rainfall {
+        // Wide rivers cut valleys, but not through ranges near plate edges, rifts, or ice sheets.
+        RiverValley
     } else if p.mountain {
         mountain_biome(generator, gx, gz, p)
     } else if p.is_land() {
@@ -445,7 +448,6 @@ fn base_biome(
         sea_biome(rng_seed, area_seed, p)
     }
 }
-
 /// The finished biome for one point: base biome, then the overrides.
 pub fn choose_biome(
     generator: &RegionGenerator,
@@ -513,6 +515,10 @@ pub fn choose_biome(
         biome = SaltMarsh;
     }
 
+    if p.lake && biome.can_have_lake() {
+        biome = biome.lake();
+    }
+
     biome
 }
 
@@ -565,12 +571,11 @@ mod tests {
                         "{biome:?} on land at ({gx}, {gz})"
                     );
                 }
-                if p.mountain
-                    && p.hotspot.is_none()
-                    && biome != RiftValley
-                    && biome != RiftLake
-                    && !p.island
-                {
+                // Rift valleys, lakes and river valleys cut into mountains, so a
+                // mountain point can be any of them and still be right.
+                let carved =
+                    matches!(biome, RiftValley | RiftLake | RiverValley) || biome.is_lake();
+                if p.mountain && p.hotspot.is_none() && !carved && !p.island {
                     let name = format!("{biome:?}");
                     assert!(name.contains("Mountains"), "mountain point got {biome:?}");
                 }
@@ -582,7 +587,6 @@ mod tests {
             seen.len()
         );
     }
-
     #[test]
     fn same_region_same_biomes() {
         let generator = RegionGenerator::new(1337);

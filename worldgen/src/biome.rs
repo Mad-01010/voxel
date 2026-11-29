@@ -314,4 +314,70 @@ impl Biome {
             _ => TidalFlats,
         }
     }
+    /// Lakes of every kind.
+    pub fn is_lake(self) -> bool {
+        use Biome::*;
+        matches!(
+            self,
+            Lake | MeltwaterLake
+                | MountainLake
+                | OceanicMountainLake
+                | PlateauLake
+                | OldMountainLake
+                | SubglacialLake
+                | RiftLake
+                | TowerKarstLake
+                | VolcanicOceanicMountainLake
+                | VolcanicMountainLake
+        )
+    }
+
+    /// Can a lake form in this biome? Not in the sea, not in another lake, and not in places
+    /// too dry, too steep or too icy (TFC's `hasLake`).
+    pub fn can_have_lake(self) -> bool {
+        use Biome::*;
+        !self.is_ocean_proper()
+            && !self.is_lake()
+            && !matches!(
+                self,
+                Badlands
+                    | ActiveShieldVolcano
+                    | DormantShieldVolcano
+                    | ExtinctShieldVolcano
+                    | AncientShieldVolcano
+                    | IceSheetMountains
+                    | IceSheetMountainsEdge
+                    | IceSheetOceanicMountains
+                    | IceSheetOceanicMountainsEdge
+                    | IceSheetShieldVolcano
+                    | IceSheetShore
+                    | GlaciatedShieldVolcano
+                    | GlaciatedMountains
+                    | GlaciatedOceanicMountains
+                    | GlaciallyCarvedMountains
+                    | GlaciallyCarvedOceanicMountains
+                    | SaltFlats
+                    | MudFlats
+            )
+    }
+
+    /// The lake biome that forms in this biome (TFC's `lakeFor`).
+    pub fn lake(self) -> Biome {
+        use Biome::*;
+        match self {
+            Mountains | CollisionalMountains => MountainLake,
+            VolcanicMountains => VolcanicMountainLake,
+            OldMountains | ExtremeDolineMountains => OldMountainLake,
+            OceanicMountains => OceanicMountainLake,
+            VolcanicOceanicMountains => VolcanicOceanicMountainLake,
+            Plateau | PlateauWide | RockyPlateau | BurrenPlateau | ShilinPlateau
+            | DolinePlateau | CenotePlateau | ExtremeDolinePlateau => PlateauLake,
+            b if b.is_flat_ice_sheet() => SubglacialLake,
+            IceSheetEdge => MeltwaterLake,
+            TowerKarstCanyons | TowerKarstHighlands | TowerKarstHills | TowerKarstPlains => {
+                TowerKarstLake
+            }
+            _ => Lake,
+        }
+    }
 }

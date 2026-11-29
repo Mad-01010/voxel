@@ -26,10 +26,9 @@ mod west_coast;
 pub use altitude::{ALTITUDE_BAND_WIDTH, Altitude};
 pub use boundary_types::{divergence, plate_velocity};
 pub use hotspots::HotspotNoise;
-pub use rivers::RiverEdge;
 
+pub use rivers::{MAX_WIDTH, MIN_WIDTH, RIVER_LENGTH, RiverEdge};
 use std::collections::HashMap;
-use std::ptr::read;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 

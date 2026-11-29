@@ -19,7 +19,7 @@ impl Rng {
         let mut rng = Self::new(0x243F_6A88_85A3_08D3);
         for &part in parts {
             rng.state ^= part;
-            rng.next_u64();
+            rng.state = rng.next_u64();
         }
         rng
     }

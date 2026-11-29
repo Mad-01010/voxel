@@ -1,6 +1,6 @@
 //! Doubling a layer's resolution (TFC's `ZoomLayer.NORMAL`).
 
-use super::{BiomeArea, Layer, cell_rng};
+use super::{Area, Layer, cell_rng};
 use crate::{biome::Biome, rng::Rng};
 
 /// Doubles the resolution of the layer below: each parent cell becomes a 2x2 block of
@@ -9,32 +9,55 @@ use crate::{biome::Biome, rng::Rng};
 /// A child copies its parent where the parent's neighbourhood agrees, and picks
 /// between neighbouring parents where it doesn't, so borders gain random wiggles at
 /// every zoom instead of staying blocky.
-pub struct ZoomLayer {
+pub struct ZoomLayer<T = Biome> {
     /// This layer's seed.
     pub seed: u64,
     /// The layer it zooms in on.
-    pub parent: Box<dyn Layer>,
+    pub parent: Box<dyn Layer<T>>,
 }
 
-/// Picks a child's biome from the four parents around it (TFC's `NORMAL` zoom): the
-/// biome that appears most often, with ties between pairs broken in a fixed order, and
+/// Picks a child's value from the four parents around it (TFC's `NORMAL` zoom): the
+/// value that appears most often, with ties between pairs broken in a fixed order, and
 /// a random pick when all four differ.
 ///
 /// * `rng`: The random numbers for the 2x2 block.
 /// * `first`, `second`, `third`, `fourth`: The parents at (0, 0), (0, +1), (+1, 0) and
 ///   (+1, +1) relative to the child's own parent. That's TFC's order: z before x.
-pub fn majority(rng: &mut Rng, first: Biome, second: Biome, third: Biome, fourth: Biome) -> Biome {
-    let _ = (rng, first, second, third, fourth, choose2, choose4);
-    todo!("TFC's NORMAL zoom choice")
+pub fn majority<T: Copy + PartialEq>(rng: &mut Rng, first: T, second: T, third: T, fourth: T) -> T {
+    if first == second {
+        if first == third || third != fourth {
+            first
+        } else {
+            choose2(rng, first, third)
+        }
+    } else if first == third {
+        if second != fourth {
+            first
+        } else {
+            choose2(rng, first, second)
+        }
+    } else if first == fourth {
+        if second != third {
+            first
+        } else {
+            choose2(rng, first, second)
+        }
+    } else if second == third || second == fourth {
+        second
+    } else if third == fourth {
+        third
+    } else {
+        choose4(rng, first, second, third, fourth)
+    }
 }
 
 /// One of two, at random.
-fn choose2(rng: &mut Rng, a: Biome, b: Biome) -> Biome {
+fn choose2<T>(rng: &mut Rng, a: T, b: T) -> T {
     if rng.next_bool() { a } else { b }
 }
 
 /// One of four, at random.
-fn choose4(rng: &mut Rng, a: Biome, b: Biome, c: Biome, d: Biome) -> Biome {
+fn choose4<T>(rng: &mut Rng, a: T, b: T, c: T, d: T) -> T {
     match rng.below(4) {
         0 => a,
         1 => b,
@@ -43,24 +66,33 @@ fn choose4(rng: &mut Rng, a: Biome, b: Biome, c: Biome, d: Biome) -> Biome {
     }
 }
 
-impl Layer for ZoomLayer {
-    /// Fills the area from the parent cells under it.
-    ///
-    /// A child at `(x, z)` has parent `(x >> 1, z >> 1)` (an arithmetic shift, so it
-    /// floors for negatives too), and `(x & 1, z & 1)` says where it sits in its 2x2
-    /// block. Children read their own parent and the parents just past it, at +1 on x
-    /// and z, so ask the parent layer for every parent under the area plus one more on
-    /// the far side of each axis.
-    ///
-    /// Every child of a parent uses the same random numbers:
-    /// `cell_rng(self.seed, parent_x, parent_z)`. Then:
-    /// - `(0, 0)`: the parent itself
-    /// - `(0, 1)`: a random pick between the parent and the one at z + 1
-    /// - `(1, 0)`: a random pick between the parent and the one at x + 1
-    /// - `(1, 1)`: [`majority`] of the four, in the order (0, 0), (0, +1), (+1, 0), (+1, +1)
-    fn area(&self, x0: i32, z0: i32, width: usize, height: usize) -> BiomeArea {
-        let _ = (x0, z0, width, height, &self.parent, self.seed, cell_rng);
-        todo!("zoom the parent area in by two")
+impl<T: Copy + PartialEq + Send + Sync> Layer<T> for ZoomLayer<T> {
+    fn area(&self, x0: i32, z0: i32, width: usize, height: usize) -> Area<T> {
+        // The parents covering the area, plus one more on the far side of each axis,
+        // since a child at an odd position also reads the next parent along.
+        let (px0, pz0) = (x0 >> 1, z0 >> 1);
+        let pwidth = (((x0 + width as i32 - 1) >> 1) - px0 + 2) as usize;
+        let pheight = (((z0 + height as i32 - 1) >> 1) - pz0 + 2) as usize;
+        let parent = self.parent.area(px0, pz0, pwidth, pheight);
+
+        Area::from_fn(x0, z0, width, height, |x, z| {
+            let (px, pz) = (x >> 1, z >> 1);
+            let north_west = parent.get(px, pz);
+            // Seeded by the PARENT's position: the 2x2 children share one sequence, as in TFC.
+            let mut rng = cell_rng(self.seed, px, pz);
+            match (x & 1, z & 1) {
+                (0, 0) => north_west,
+                (0, _) => choose2(&mut rng, north_west, parent.get(px, pz + 1)),
+                (_, 0) => choose2(&mut rng, north_west, parent.get(px + 1, pz)),
+                _ => majority(
+                    &mut rng,
+                    north_west,
+                    parent.get(px, pz + 1),
+                    parent.get(px + 1, pz),
+                    parent.get(px + 1, pz + 1),
+                ),
+            }
+        })
     }
 }
 

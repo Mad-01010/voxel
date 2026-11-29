@@ -1,9 +1,10 @@
 //! Smoothing single-cell bumps out of a border (TFC's `SmoothLayer`).
 
 use super::Neighbours;
-use crate::{biome::Biome, rng::Rng};
+use crate::rng::Rng;
 
-/// Removes one-cell notches and spikes along borders.
+/// Removes one-cell notches and spikes along borders. Works on anything comparable:
+/// biomes, and the rock stack's rock kinds.
 ///
 /// Looks at the two opposite pairs of neighbours (west and east, north and south):
 /// - If exactly one pair matches, the cell takes that pair's biome, filling a notch or
@@ -13,14 +14,26 @@ use crate::{biome::Biome, rng::Rng};
 ///
 /// * `rng`: The cell's random numbers.
 /// * `n`: The cell and its neighbours.
-pub fn smooth(rng: &mut Rng, n: Neighbours) -> Biome {
-    let _ = (rng, n);
-    todo!("fill notches from a matching pair of neighbours")
+pub fn smooth<T: Copy + PartialEq>(rng: &mut Rng, n: Neighbours<T>) -> T {
+    let (across_x, across_z) = (n.west == n.east, n.north == n.south);
+    match (across_x, across_z) {
+        (true, true) => {
+            if rng.next_bool() {
+                n.west
+            } else {
+                n.north
+            }
+        }
+        (true, false) => n.west,
+        (false, true) => n.north,
+        (false, false) => n.center,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::biome::Biome;
     use Biome::{Hills as H, Mountains as M, Ocean as O, Plains as P};
 
     fn around(north: Biome, east: Biome, south: Biome, west: Biome, center: Biome) -> Neighbours {

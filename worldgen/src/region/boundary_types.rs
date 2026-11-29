@@ -26,12 +26,8 @@ use super::{Region, RegionGenerator};
 /// (TFC uses `[0, 1)` per axis. Only differences between velocities matter, so that's
 /// the same thing at half the scale.)
 pub fn plate_velocity(cell: &Cell) -> (f64, f64) {
-    let hash = cell.hash;
-    let high: u16 = (hash >> 16) as u16;
-    let low = hash as u16;
-    let vx = (high as f64 / u16::MAX as f64) * 2.0 - 1.0;
-    let vz = (low as f64 / u16::MAX as f64) * 2.0 - 1.0;
-    (vx, vz)
+    let to = |b: u32| b as f64 / u16::MAX as f64 * 2.0 - 1.0;
+    (to(cell.hash & 0xFFFF), to(cell.hash >> 16))
 }
 
 /// How fast plate B is moving away from plate A, along the line from A's centre to B's.

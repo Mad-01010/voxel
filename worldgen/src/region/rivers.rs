@@ -98,7 +98,6 @@ pub fn best_starting_angle(region: &Region, rng: &mut Rng, gx: i32, gz: i32) -> 
                 continue;
             }
 
-            // TODO: compute score and compare against best_score / tie_count
             let score = (p.distance_to_ocean as i32 - 1) - dx.abs() - dz.abs();
             if score > best_score {
                 best_angle = Some((dz as f64).atan2(dx as f64));

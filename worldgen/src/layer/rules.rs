@@ -49,10 +49,8 @@ pub fn region_edge(_: &mut Rng, n: Neighbours) -> Biome {
                 return RollingHills;
             }
         }
-        DeepOceanTrench => {
-            if n.any(|b| !b.is_ocean_proper()) {
-                return Ocean;
-            }
+        DeepOceanTrench if n.any(|b| !b.is_ocean_proper()) => {
+            return Ocean;
         }
         _ => {}
     }
