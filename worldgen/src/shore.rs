@@ -15,17 +15,19 @@
 //! **The tide line** isn't sea level: it's a slow noise between 63 and 67 (plus a little
 //! wobble), standing in for tides, so beaches are higher in some places than others.
 //!
-//! **Not here yet.** TFC's shores also carve in 3D: overhanging sea cliffs, arches, sea
-//! stacks, tide pools. That needs a 3D density pass (it comes with caves). Here only the
-//! 2D height part of each shore runs, so cliffs are steep slopes and stacks are missing.
+//! **In 3D.** Most shores also open cells *under* that height ([`ShoreCarving`]): sea stacks
+//! are high ground with all but the stacks taken away, terraces end in overhanging cliffs, and
+//! the waves cut notches and round pools in rock shelves. [`crate::hollow`] adds it up with
+//! everything else that's open.
 //!
 //! From TFC's `ChunkHeightFiller`, `ShoreBlendType` and `ShoreNoise`.
 
 use crate::{
     biome::Biome,
-    biome_noise::{SEA_LEVEL, clamped_map, hills, map, simplex},
+    biome_noise::{SEA_LEVEL, clamped_map, hills, jf, map, simplex},
     blend::{BiomeWeights, BlendGroup, blend_group},
     noise::{Noise2D, OpenSimplex2D},
+    volcano::cells::Cellular,
 };
 
 /// How a shore biome reshapes the blended height (TFC's `ShoreBlendType`).
@@ -49,7 +51,7 @@ pub enum ShoreBlend {
     SetbackCliffs,
     /// Rock shelves stepping down into the sea, no beach.
     RockyShores,
-    /// A beach under cliffs, with stacks standing in the sea (the stacks are 3D, not here yet).
+    /// A beach under cliffs, with stacks standing in the sea.
     SeaStacks,
 }
 
@@ -67,7 +69,27 @@ impl ShoreBlend {
         ShoreBlend::RockyShores,
         ShoreBlend::SeaStacks,
     ];
+
+    /// Whether it says itself what's open under its ground ([`ShoreCarving`]), in place of the
+    /// biomes' cenotes and underground lakes. The others let those through.
+    pub fn carves(self) -> bool {
+        !matches!(
+            self,
+            ShoreBlend::None | ShoreBlend::Classic | ShoreBlend::Dunes
+        )
+    }
 }
+
+/// How far along the shelves of embayments and rocky shores the highest begins
+/// ([`ShoreNoises::shelf_progress`]).
+const TOP_EDGE: f64 = 0.7;
+/// Where the middle shelf begins.
+const MID_EDGE: f64 = 0.35;
+/// Where rocky shores' lowest shelf begins.
+const LOW_EDGE: f64 = 0.10;
+
+/// The land's weight where setback cliffs stand up from the bank.
+const CLIFF_FOOT: f64 = 0.25;
 
 /// Whether a biome counts as shore when partitioning weights (TFC's `.shore()`).
 ///
@@ -161,7 +183,7 @@ pub fn simple_beach_no_land_blend(tide: f64, ocean_weight: f64) -> f64 {
 }
 
 /// Everything a shore blend needs to know about one column.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ShoreColumn {
     /// The block column.
     pub x: i32,
@@ -278,6 +300,16 @@ pub struct ShoreNoises {
     tide_pools: Box<dyn Noise2D>,
     upper_terrace: Box<dyn Noise2D>,
     lower_terrace: Box<dyn Noise2D>,
+    /// Rocky shores: one round pool a cell, in some.
+    pools: Cellular,
+    /// How much wider than usual the pools are.
+    pool_size: Box<dyn Noise2D>,
+    /// Sea stacks: one a cell, in some.
+    stacks: Cellular,
+    /// Which have one: near 1.
+    crowding: Box<dyn Noise2D>,
+    /// Roughens cliffs, in 3D.
+    cliffs: OpenSimplex2D,
 }
 
 impl ShoreNoises {
@@ -324,6 +356,19 @@ impl ShoreNoises {
                 .boxed(),
             upper_terrace: hills(seed, 18.0, 30.0).boxed(),
             lower_terrace: hills(seed, 3.0, 11.0).boxed(),
+            pools: Cellular::new(seed.wrapping_add(323)).spread_f64(0.022),
+            pool_size: simplex(seed, 0)
+                .octaves(3)
+                .spread(0.06)
+                .map(|v| clamped_map(v, -0.7, 0.7, -0.05, 0.15))
+                .boxed(),
+            stacks: Cellular::new(seed.wrapping_add(323)).spread_f64(0.05),
+            crowding: simplex(seed, 5424)
+                .octaves(2)
+                .map(|v| 1.0 - v.abs())
+                .spread(0.015)
+                .boxed(),
+            cliffs: simplex(seed, 0).improved_xz().octaves(2).spread(jf(0.1)),
         }
     }
 
@@ -357,7 +402,7 @@ impl ShoreNoises {
                 let tide = self.tide(c.x, c.z);
                 let sand = simple_beach_no_land_blend(tide, c.ocean_weight);
                 let full_bank = self.bank.get(x, z) + sand;
-                if c.land_weight >= 0.25 {
+                if c.land_weight >= CLIFF_FOOT {
                     // The cliffs themselves: keep the land's height.
                     return c.height;
                 }
@@ -425,22 +470,13 @@ impl ShoreNoises {
     ///   line (rocky shores).
     /// * `low_shelf`: Rocky shores have a third, low shelf at this base height.
     fn shelves(&self, c: &ShoreColumn, bottom: f64, low_shelf: Option<f64>) -> f64 {
-        const TOP_EDGE: f64 = 0.7;
-        const MID_EDGE: f64 = 0.35;
-        const LOW_EDGE: f64 = 0.10;
         let (x, z) = (c.x as f64, c.z as f64);
 
-        let roughness = self.roughness.get(x, z) + self.tide_pools.get(x, z);
+        let roughness = self.shelf_roughness(x, z);
         let top = SEA_LEVEL + roughness + 15.0;
         let mid = SEA_LEVEL + roughness + 9.0;
 
-        let base = self.shelf_intensity.get(x, z);
-        let progress = if c.ocean_weight > 0.10 {
-            clamped_map(c.ocean_weight, 0.1, 0.3, base, base - c.ocean_weight * 3.0)
-        } else {
-            let land = clamped_map(c.land_weight, 0.4, 0.0, base + c.land_weight * 2.0, base);
-            clamped_map(c.ocean_weight, 0.0, 0.1, base + land, base)
-        };
+        let progress = self.shelf_progress(c);
         let steep = self.steepness.get(x, z);
 
         if progress > TOP_EDGE + steep {
@@ -471,6 +507,23 @@ impl ShoreNoises {
         }
     }
 
+    /// How far over its usual height a rock shelf is at a column, dips included.
+    fn shelf_roughness(&self, x: f64, z: f64) -> f64 {
+        self.roughness.get(x, z) + self.tide_pools.get(x, z)
+    }
+
+    /// How far up the rock shelves a column is, from the sea (under [`LOW_EDGE`]) to the top
+    /// one (over [`TOP_EDGE`]).
+    fn shelf_progress(&self, c: &ShoreColumn) -> f64 {
+        let base = self.shelf_intensity.get(f64::from(c.x), f64::from(c.z));
+        if c.ocean_weight > 0.10 {
+            clamped_map(c.ocean_weight, 0.1, 0.3, base, base - c.ocean_weight * 3.0)
+        } else {
+            let land = clamped_map(c.land_weight, 0.4, 0.0, base + c.land_weight * 2.0, base);
+            clamped_map(c.ocean_weight, 0.0, 0.1, base + land, base)
+        }
+    }
+
     /// Mixes every shore blend in the column by its share of the weight (TFC's
     /// `adjustHeightForShoreContributions`). Each blend is sampled once.
     pub fn blend(&self, weights: &BiomeWeights, c: &ShoreColumn) -> f64 {
@@ -487,11 +540,414 @@ impl ShoreNoises {
     }
 }
 
-/// A column's final height and biome, after shores and the tide clamp.
+/// How wide a notch or an overhang is at a height: a parabola, `foot` wide at 0 and `head` at
+/// `full`, and `head` from where it gets there (TFC's `widthFunction`).
+///
+/// * `y`: The height over the foot.
+/// * `full`: The height of the head over it.
+/// * `foot`, `head`: The widths.
+///
+/// Returns the width.
+fn curve(y: f64, full: f64, foot: f64, head: f64) -> f64 {
+    let width = foot + (y * y / (full * full)) * (head - foot);
+    if foot > head {
+        width.max(head)
+    } else {
+        width.min(head)
+    }
+}
+
+/// How open the sea stacks' and terraces' air is: well over what a cell needs, so it wins over
+/// the other biomes in the column.
+const CLEARED: f64 = 3.0;
+
+/// How one kind of shore opens a column in 3D (each `ShoreNoise` sampler's `noise`), in place of
+/// the biomes' own openings.
+pub struct ShoreCarving<'a> {
+    /// Roughens cliffs in 3D (TFC's `BiomeNoise.cliffNoise`).
+    cliffs: &'a OpenSimplex2D,
+    /// The column, in blocks.
+    x: f64,
+    z: f64,
+    shape: ShoreShape,
+}
+
+/// What a shore opens: see each [`ShoreBlend`].
+#[derive(Clone, Copy, Debug)]
+enum ShoreShape {
+    /// A beach at the edge of its biome: what's over the sand is worn away, the higher the more.
+    Sandy { sand: f64, weight: f64 },
+    /// A rough cliff standing over a low bank.
+    SetbackCliffs {
+        bank: f64,
+        /// The land's height: the top of the cliff.
+        top: f64,
+        land_weight: f64,
+    },
+    /// Rock shelves over a beach, with notches cut in under the middle one.
+    Embayments {
+        tide: f64,
+        sand: f64,
+        /// How far up the shelves the column is: see [`ShoreNoises::shelf_progress`].
+        progress: f64,
+        height: f64,
+        middle: f64,
+    },
+    /// Rock shelves over the sea, with notches under the lowest and round pools worn down
+    /// through all of them.
+    RockyShores {
+        /// The sea's edge: solid under it.
+        edge: f64,
+        progress: f64,
+        height: f64,
+        low: f64,
+        top: f64,
+        /// The squared distance from a pool's middle, and how much wider than usual it is.
+        pool: f64,
+        pool_size: f64,
+    },
+    /// Everything over the beach gone but the stacks, and the cliff behind them.
+    SeaStacks {
+        tide: f64,
+        sand: f64,
+        land_weight: f64,
+        /// 1 by the beach, to 0 out at sea, where the stacks end.
+        standing: f64,
+        /// How far from a stack's middle, squared; 3 or so where there's none.
+        distance: f64,
+    },
+    /// The high step, its cliff standing over the low one, and the sea's cliff under that.
+    UpperTerrace {
+        sand: f64,
+        land_weight: f64,
+        ocean_weight: f64,
+        lower: f64,
+    },
+    /// The low step, its cliff hanging over the sea.
+    LowerTerrace { sand: f64, ocean_weight: f64 },
+}
+
+impl ShoreCarving<'_> {
+    /// A y every shore is solid under: lower than the sand ever lies (`tide - 4`, and a bank
+    /// up to 1 under it).
+    pub const LOWEST: i32 = SEA_LEVEL as i32 - 8;
+
+    /// How open a cell is: over 0.4 is open, 0 or less is rock.
+    ///
+    /// * `y`: Its height (TFC y).
+    pub fn noise(&self, y: i32) -> f64 {
+        let y = f64::from(y);
+        match self.shape {
+            ShoreShape::Sandy { sand, weight } => {
+                if y <= sand || weight > 0.5 {
+                    0.0
+                } else {
+                    ((y - sand) * 0.125).clamp(0.0, 1.0) * map(weight, 0.0, 0.5, 0.7, 0.0)
+                }
+            }
+            ShoreShape::SetbackCliffs {
+                bank,
+                top,
+                land_weight,
+            } => {
+                if y <= bank {
+                    0.0
+                } else if land_weight >= CLIFF_FOOT {
+                    // The cliff leans back with the land's weight, as rough as its middle is near.
+                    let up = clamped_map(y, bank, top, 0.30, 1.0);
+                    let back = clamped_map(land_weight, CLIFF_FOOT, 0.45, 0.0, 1.0);
+                    let middle = |v: f64| (3.0 - 6.0 * (v - 0.5).abs()).min(1.0);
+                    let rough = middle(up) * middle(back) * self.cliffs.get_3d(self.x, y, self.z);
+                    (up - rough - back) * 3.0
+                } else {
+                    0.7
+                }
+            }
+            ShoreShape::Embayments {
+                tide,
+                sand,
+                progress,
+                height,
+                middle,
+            } => {
+                if y <= sand {
+                    -0.6
+                } else if height <= middle {
+                    let depth = self.cliffs.get_3d(self.x, y, self.z) * 0.06 + 0.06;
+                    let edge = curve(y - tide, middle - tide, MID_EDGE + depth, MID_EDGE);
+                    0.4 + 3.0 * (edge - progress)
+                } else if y <= height {
+                    0.0
+                } else {
+                    0.7
+                }
+            }
+            ShoreShape::RockyShores {
+                edge,
+                progress,
+                height,
+                low,
+                top,
+                pool,
+                pool_size,
+            } => {
+                if y <= edge {
+                    return 0.0;
+                }
+                if y >= height {
+                    return 0.7;
+                }
+                let notch = if height <= low {
+                    let notch = curve(y - edge, low - edge, LOW_EDGE + 0.11, LOW_EDGE);
+                    0.4 + 3.0 * (notch - progress)
+                } else {
+                    0.0
+                };
+                if pool < 0.25 {
+                    let width = curve(y - edge, top - edge, 0.25 - pool_size, 0.12 - pool_size);
+                    notch.max(3.0 * (width - pool))
+                } else {
+                    notch
+                }
+            }
+            ShoreShape::SeaStacks {
+                tide,
+                sand,
+                land_weight,
+                standing,
+                distance,
+            } => {
+                if y <= sand {
+                    return 0.0;
+                }
+                // Stacks are narrow at the foot, where the waves are, and wider up to 14 over
+                // the sea.
+                let (foot, head) = (tide + 1.0, SEA_LEVEL + 14.0);
+                let up = y - foot;
+                let rough = 0.04 * self.cliffs.get_3d(self.x, up, self.z).abs();
+                let width = curve(
+                    up,
+                    head - foot,
+                    (0.06 + rough) * standing,
+                    (0.18 + rough) * standing,
+                );
+                let stacks = ((distance - width) * 10.0).clamp(0.0, 1.0)
+                    * clamped_map(y, foot, head, CLEARED, 0.75);
+                if land_weight >= 0.22 + rough {
+                    let cliff = curve(up, head - foot, 0.26 + rough, 0.22 + rough);
+                    stacks.min(((cliff - land_weight) * 10.0).clamp(0.0, 1.0) * CLEARED)
+                } else {
+                    stacks
+                }
+            }
+            ShoreShape::UpperTerrace {
+                sand,
+                land_weight,
+                ocean_weight,
+                lower,
+            } => {
+                if y < lower {
+                    return self.sea_cliff(y, sand, ocean_weight);
+                }
+                let (foot, head) = (SEA_LEVEL + 11.0, SEA_LEVEL + 25.0);
+                let up = y - foot;
+                let rough = 0.04 * self.cliffs.get_3d(self.x, up, self.z).abs();
+                if land_weight >= 0.32 + rough {
+                    let cliff = curve(up, head - foot, 0.36 + rough, 0.32 + rough);
+                    ((cliff - land_weight) * 10.0).clamp(0.0, 1.0) * CLEARED
+                } else {
+                    clamped_map(y, lower, lower + 6.0, 0.0, CLEARED)
+                }
+            }
+            ShoreShape::LowerTerrace { sand, ocean_weight } => {
+                self.sea_cliff(y, sand, ocean_weight)
+            }
+        }
+    }
+
+    /// The cliff the low terrace ends in: hanging over the sea, 4 under it to 11 over.
+    ///
+    /// * `y`: The cell's height.
+    /// * `sand`: The beach's: solid under it.
+    /// * `ocean_weight`: How much of the column is sea.
+    ///
+    /// Returns how open the cell is.
+    fn sea_cliff(&self, y: f64, sand: f64, ocean_weight: f64) -> f64 {
+        if y <= sand {
+            return 0.0;
+        }
+        let (foot, head) = (SEA_LEVEL - 4.0, SEA_LEVEL + 11.0);
+        let up = y - foot;
+        let rough = 0.12 * self.cliffs.get_3d(self.x, up, self.z).abs();
+        if ocean_weight >= 0.22 - rough {
+            let cliff = curve(up, head - foot, 0.22 - rough, 0.26 - rough);
+            ((ocean_weight - cliff) * 20.0).clamp(0.0, 1.0) * CLEARED
+        } else {
+            0.0
+        }
+    }
+}
+
+impl ShoreNoises {
+    /// What each kind of shore in a column opens under its ground.
+    ///
+    /// * `weights`: The column's biome weights.
+    /// * `c`: The column.
+    ///
+    /// Returns them with their weights: only those that open anything.
+    pub fn carvings(
+        &self,
+        weights: &BiomeWeights,
+        c: &ShoreColumn,
+    ) -> Vec<(f64, ShoreCarving<'_>)> {
+        let mut by_type = [0.0; ShoreBlend::ALL.len()];
+        for (biome, weight) in weights.iter() {
+            by_type[shore_blend(biome) as usize] += weight;
+        }
+        ShoreBlend::ALL
+            .iter()
+            .zip(by_type)
+            .filter(|&(_, w)| w > 0.0)
+            .filter_map(|(&blend, w)| Some((w, self.carving(blend, c)?)))
+            .collect()
+    }
+
+    /// What one kind of shore opens under a column (each `ShoreNoise` sampler's
+    /// `setColumnAndSampleHeight`, for what its `noise` then needs).
+    ///
+    /// * `blend`: The kind.
+    /// * `c`: The column.
+    ///
+    /// Returns it, or `None` if it opens nothing.
+    pub fn carving(&self, blend: ShoreBlend, c: &ShoreColumn) -> Option<ShoreCarving<'_>> {
+        let (x, z) = (f64::from(c.x), f64::from(c.z));
+        let tide = self.tide(c.x, c.z);
+        let sand = || simple_beach(tide, c.height, c.land_weight, c.ocean_weight);
+        let shape = match blend {
+            ShoreBlend::None | ShoreBlend::Classic | ShoreBlend::Dunes => return None,
+            // Away from its edge, all solid.
+            ShoreBlend::Sandy if c.this_weight > 0.5 => return None,
+            ShoreBlend::Sandy => ShoreShape::Sandy {
+                sand: sand(),
+                weight: c.this_weight,
+            },
+            ShoreBlend::SetbackCliffs => ShoreShape::SetbackCliffs {
+                bank: if c.land_weight >= CLIFF_FOOT {
+                    // Under the cliff, the bank goes on as if there were no cliff.
+                    self.bank.get(x, z) + simple_beach_no_land_blend(tide, c.ocean_weight)
+                } else {
+                    self.height(blend, c)
+                },
+                top: c.height,
+                land_weight: c.land_weight,
+            },
+            ShoreBlend::Embayments => ShoreShape::Embayments {
+                tide,
+                sand: sand(),
+                progress: self.shelf_progress(c),
+                height: self.height(blend, c),
+                middle: SEA_LEVEL + self.shelf_roughness(x, z) + 9.0,
+            },
+            ShoreBlend::RockyShores => {
+                let rough = self.shelf_roughness(x, z);
+                let cell = self.pools.cell(x, z);
+                ShoreShape::RockyShores {
+                    edge: tide - 4.0,
+                    progress: self.shelf_progress(c),
+                    height: self.height(blend, c),
+                    low: SEA_LEVEL + rough + 3.0,
+                    top: SEA_LEVEL + rough + 15.0,
+                    // Most cells far from any other have none.
+                    pool: if cell.noise > 0.25 && cell.f2 >= 0.5 {
+                        1.0
+                    } else {
+                        cell.f1
+                    },
+                    pool_size: self.pool_size.get(x, z),
+                }
+            }
+            ShoreBlend::SeaStacks => ShoreShape::SeaStacks {
+                tide,
+                // Where there's only this shore, high tide covers the beach.
+                sand: clamped_map(c.this_weight, 0.5, 0.8, sand(), sand().min(tide - 1.0)),
+                land_weight: c.land_weight,
+                standing: clamped_map(c.ocean_weight, 0.1, 0.25, 1.0, 0.0),
+                distance: self.stack_distance(x, z),
+            },
+            ShoreBlend::UpperTerrace => ShoreShape::UpperTerrace {
+                sand: sand(),
+                land_weight: c.land_weight,
+                ocean_weight: c.ocean_weight,
+                lower: self.lower_terrace.get(x, z),
+            },
+            ShoreBlend::LowerTerrace => ShoreShape::LowerTerrace {
+                sand: sand(),
+                ocean_weight: c.ocean_weight,
+            },
+        };
+        Some(ShoreCarving {
+            cliffs: &self.cliffs,
+            x,
+            z,
+            shape,
+        })
+    }
+
+    /// How far a column is from the middle of a sea stack, squared, in cells of the noise that
+    /// places them: one a cell, where the slow noise at its centre is near 0.
+    ///
+    /// * `x`, `z`: The column, in blocks.
+    ///
+    /// Returns the distance: 3 to 9 in a cell with no stack. Near a cell's edge it's more,
+    /// which leaves gaps between stacks, but less so where they're crowded: there they join up
+    /// into arches and walls.
+    fn stack_distance(&self, x: f64, z: f64) -> f64 {
+        let cell = self.stacks.cell(x, z);
+        let from_edge = if cell.f1 > 0.0 {
+            cell.f2 - cell.f1
+        } else {
+            1.0
+        };
+        let at_edge = clamped_map(self.crowding.get(x, z), 0.2, 0.6, 3.0, 1.0);
+        let distance = if self.crowding.get(cell.x, cell.z) < 0.85 {
+            CLEARED
+        } else {
+            cell.f1
+        };
+        distance * clamped_map(from_edge.abs(), 0.0, 0.25, at_edge, 1.0)
+    }
+}
+
+/// A column's height and biome: after shores and the tide clamp here, then rivers and
+/// the centred features (volcanoes) in `ChunkGenerator::column`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Column {
+    /// The terrain's height.
     pub height: f64,
+    /// The column's biome.
     pub biome: Biome,
+    /// The height before the centred features raised (or set) it: the same as `height`
+    /// until they're applied, and wherever there are none (TFC's `preVolcanicHeight`).
+    pub pre_volcanic_height: f64,
+    /// The height before the rivers cut it.
+    pub pre_river_height: f64,
+    /// What the shores went by, if any shore is in the column's blend.
+    pub shore: Option<ShoreColumn>,
+}
+
+impl Column {
+    /// How deep under the surface nothing may carve the terrain (TFC's
+    /// `surfaceIntegrityDepth`): three times the whole blocks a centred feature raised
+    /// the column by, so a volcano's flanks stay solid; 0 where nothing raised it.
+    /// The biomes' and shores' openings go by it ([`crate::hollow`]); caves and rivers ignore
+    /// it.
+    ///
+    /// Returns the depth, in blocks.
+    pub fn surface_integrity_depth(&self) -> i32 {
+        let raised = self.height - self.pre_volcanic_height;
+        // Java's `(int) delta * 3`: the cast binds first, truncating.
+        if raised > 0.0 { raised as i32 * 3 } else { 0 }
+    }
 }
 
 /// The column's height and biome (TFC's `sampleColumnHeightAndBiome`, up to rivers).
@@ -517,20 +973,21 @@ pub fn sample_column(
     let land_weight = p.land_weight();
     let mut height = p.height;
 
-    if let Some((shore_biome, this_weight)) = p.shore.filter(|_| p.shore_weight > 0.0) {
-        let column = ShoreColumn {
-            x,
-            z,
-            height,
-            ocean_weight: p.ocean_weight,
-            land_weight,
-            shore_weight: p.shore_weight,
-            this_weight,
-            biome: shore_biome,
-            shore_height: p.shore_height,
-            normal_height: p.normal_height,
-        };
-        height = shores.blend(weights, &column);
+    let shore = p.shore.filter(|_| p.shore_weight > 0.0);
+    let shore = shore.map(|(shore_biome, this_weight)| ShoreColumn {
+        x,
+        z,
+        height,
+        ocean_weight: p.ocean_weight,
+        land_weight,
+        shore_weight: p.shore_weight,
+        this_weight,
+        biome: shore_biome,
+        shore_height: p.shore_height,
+        normal_height: p.normal_height,
+    });
+    if let Some(column) = &shore {
+        height = shores.blend(weights, column);
     }
 
     if p.ocean_weight >= 0.25 {
@@ -541,6 +998,9 @@ pub fn sample_column(
     Column {
         height,
         biome: p.biome(),
+        pre_volcanic_height: height,
+        pre_river_height: height,
+        shore,
     }
 }
 

@@ -6,7 +6,7 @@
 //! here: OpenSimplex2D::new(seed).spread(0.24).scaled(2.5, 8.7).octaves(4)
 //! ```
 
-use fastnoise_lite::{DomainWarpType, FastNoiseLite, FractalType, NoiseType};
+use fastnoise_lite::{DomainWarpType, FastNoiseLite, FractalType, NoiseType, RotationType3D};
 
 /// Anything that maps a 2D position to a value.
 ///
@@ -167,7 +167,7 @@ pub trait Noise2D: Send + Sync {
         }
     }
     /// Fades this noise in where `easing` rises from `start` to `end`: the output is
-    /// scaled by `min_scale` at or below `start`, by hat who here`max_scale` at or above `end`, and
+    /// scaled by `min_scale` at or below `start`, by `max_scale` at or above `end`, and
     /// by a linear blend in between.
     fn ease_in(
         self,
@@ -269,6 +269,9 @@ impl OpenSimplex2D {
         let mut fnl = FastNoiseLite::with_seed(seed);
         fnl.set_noise_type(Some(NoiseType::OpenSimplex2S));
         fnl.set_frequency(Some(1.0));
+        // As TFC's constructor does. The library starts at 3, which plain noise ignores but a
+        // domain warp doesn't.
+        fnl.set_fractal_octaves(Some(1));
         Self {
             fnl,
             frequency: 1.0,
@@ -280,6 +283,17 @@ impl OpenSimplex2D {
     /// `spread`, `octaves` and `scaled` settings.
     pub fn get_3d(&self, x: f64, y: f64, z: f64) -> f64 {
         self.midpoint + self.fnl.get_noise_3d(x, y, z) as f64 * self.amplitude
+    }
+
+    /// The same noise, turned in three dimensions so its xz planes look better (the
+    /// `ImproveXZPlanes` that TFC's `OpenSimplex3D` always sets). Two dimensions aren't
+    /// changed.
+    ///
+    /// Returns the noise.
+    pub fn improved_xz(mut self) -> Self {
+        self.fnl
+            .set_rotation_type_3d(Some(RotationType3D::ImproveXZPlanes));
+        self
     }
 
     /// Multiplies the frequency: values below 1 stretch the noise out (bigger features).
@@ -510,6 +524,25 @@ mod tests {
         for i in 0..50 {
             let (x, z) = (i as f64 * 11.0, i as f64 * 5.0);
             assert_eq!(warped.get(x, z), plain.get(x, z));
+        }
+    }
+
+    /// Where TFC's own `OpenSimplex2D` moves points, compiled and run for seed 42: with no
+    /// `octaves`, a warp has one (20 000 points agreed to the last bit).
+    #[test]
+    fn a_warp_has_one_octave_like_tfcs() {
+        let warp: DomainWarp = OpenSimplex2D::new(42)
+            .scaled(-10.0, 10.0)
+            .spread(0.05)
+            .into();
+        for (x, z, to_x, to_z) in [
+            (-6266.0, -16340.0, -6272.389430999756, -16337.298435211182),
+            (-5790.0, 2581.0, -5791.465829849243, 2582.570082783699),
+            (12981.0, 12806.0, 12980.98315346241, 12801.497749328613),
+        ] {
+            let (ours_x, ours_z) = warp.apply(x, z);
+            assert!((ours_x - to_x).abs() < 1e-6, "{x}, {z}: {ours_x}");
+            assert!((ours_z - to_z).abs() < 1e-6, "{x}, {z}: {ours_z}");
         }
     }
 }

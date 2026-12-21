@@ -1,8 +1,10 @@
-//! Tree blocks: the 19 kinds of wood in TFC's forests, and the parts of a tree.
+//! Tree blocks: TFC's 20 kinds of wood, and the parts of a tree.
 
-/// A kind of tree, and so of wood (TFC's `Wood`, minus mangrove, which grows in its
-/// own swamp feature rather than the forest).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+use serde::{Deserialize, Serialize};
+
+/// A kind of tree, and so of wood (TFC's `Wood`, in its order). Mangrove grows only in
+/// salt marshes, in its own forest; the rest in the forest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Wood {
     Acacia,
     Ash,
@@ -13,6 +15,7 @@ pub enum Wood {
     DouglasFir,
     Hickory,
     Kapok,
+    Mangrove,
     Maple,
     Oak,
     Palm,
@@ -27,7 +30,7 @@ pub enum Wood {
 
 impl Wood {
     /// Every wood, in declaration order (so `Wood::ALL[w as usize] == w`).
-    pub const ALL: [Wood; 19] = [
+    pub const ALL: [Wood; 20] = [
         Wood::Acacia,
         Wood::Ash,
         Wood::Aspen,
@@ -37,6 +40,7 @@ impl Wood {
         Wood::DouglasFir,
         Wood::Hickory,
         Wood::Kapok,
+        Wood::Mangrove,
         Wood::Maple,
         Wood::Oak,
         Wood::Palm,
@@ -61,6 +65,7 @@ impl Wood {
             Wood::DouglasFir => "douglas_fir",
             Wood::Hickory => "hickory",
             Wood::Kapok => "kapok",
+            Wood::Mangrove => "mangrove",
             Wood::Maple => "maple",
             Wood::Oak => "oak",
             Wood::Palm => "palm",
@@ -85,7 +90,7 @@ impl Wood {
 
     /// Its row in TFC's autumn colour map (`foliage_fall.png`): which colours its leaves
     /// turn (TFC's `Wood.autumnIndex`). Conifers have 0, but never turn.
-    pub fn autumn_index(self) -> u8 {
+    pub const fn autumn_index(self) -> u8 {
         match self {
             Wood::Acacia => 210,
             Wood::Ash => 10,
@@ -95,6 +100,7 @@ impl Wood {
             Wood::Chestnut => 40,
             Wood::Hickory => 230,
             Wood::Kapok => 30,
+            Wood::Mangrove => 100,
             Wood::Maple => 0,
             Wood::Oak => 120,
             Wood::Palm => 255,
@@ -112,7 +118,7 @@ impl Wood {
 }
 
 /// Which way a log's grain runs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Axis {
     X,
     Y,
@@ -120,7 +126,7 @@ pub enum Axis {
 }
 
 /// A part of a tree.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum WoodPart {
     /// A log (TFC's `wood/log`): bark on the sides, rings on the two ends its axis
     /// points through.
@@ -143,7 +149,7 @@ pub const MAX_FALLEN_LEAVES: u8 = 7;
 /// An enum, not a `u8`, so the compiler knows only seven values are used: the spare
 /// values give it room to store which kind of block it is, so the engine's blocks stay
 /// three bytes (the same way `Option<&T>` costs nothing over `&T`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum Layers {
     One = 1,
@@ -194,7 +200,8 @@ mod tests {
         for w in Wood::ALL {
             assert_eq!(Wood::from_name(w.name()), Some(w));
         }
-        assert_eq!(Wood::from_name("mangrove"), None);
+        assert_eq!(Wood::from_name("mangrove"), Some(Wood::Mangrove));
+        assert_eq!(Wood::from_name("cypress"), None);
     }
 
     #[test]

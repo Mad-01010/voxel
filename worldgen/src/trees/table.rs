@@ -5,9 +5,12 @@
 use super::{
     forest::{Climate, ForestEntry},
     template::TemplateId,
-    tree::{Ground, Layer, Tree, TreePlacement, Trunk},
+    tree::{Ground, Layer, RootSystem, Tree, TreePlacement, Trunk},
 };
-use crate::wood::Wood;
+use crate::{
+    soil_discs::{ALFISOL_AREA, DUFF_AREA, PODZOL_AREA},
+    wood::Wood,
+};
 
 /// The forest's species (TFC's `#tfc:forest_trees` tag), in the tag's order.
 pub static FOREST_ENTRIES: [ForestEntry; 19] = [
@@ -35,6 +38,7 @@ pub static FOREST_ENTRIES: [ForestEntry; 19] = [
         fallen_leaves: true,
         bush: true,
         fallen_tree_chance: 0,
+        soil: Some(DUFF_AREA),
     },
     ForestEntry {
         wood: Wood::Ash,
@@ -60,6 +64,7 @@ pub static FOREST_ENTRIES: [ForestEntry; 19] = [
         fallen_leaves: true,
         bush: true,
         fallen_tree_chance: 14,
+        soil: Some(ALFISOL_AREA),
     },
     ForestEntry {
         wood: Wood::Aspen,
@@ -85,6 +90,7 @@ pub static FOREST_ENTRIES: [ForestEntry; 19] = [
         fallen_leaves: true,
         bush: true,
         fallen_tree_chance: 14,
+        soil: Some(DUFF_AREA),
     },
     ForestEntry {
         wood: Wood::Birch,
@@ -110,6 +116,7 @@ pub static FOREST_ENTRIES: [ForestEntry; 19] = [
         fallen_leaves: true,
         bush: true,
         fallen_tree_chance: 14,
+        soil: Some(ALFISOL_AREA),
     },
     ForestEntry {
         wood: Wood::Blackwood,
@@ -135,6 +142,7 @@ pub static FOREST_ENTRIES: [ForestEntry; 19] = [
         fallen_leaves: true,
         bush: true,
         fallen_tree_chance: 14,
+        soil: Some(DUFF_AREA),
     },
     ForestEntry {
         wood: Wood::Chestnut,
@@ -160,6 +168,7 @@ pub static FOREST_ENTRIES: [ForestEntry; 19] = [
         fallen_leaves: true,
         bush: true,
         fallen_tree_chance: 14,
+        soil: Some(ALFISOL_AREA),
     },
     ForestEntry {
         wood: Wood::DouglasFir,
@@ -185,6 +194,7 @@ pub static FOREST_ENTRIES: [ForestEntry; 19] = [
         fallen_leaves: true,
         bush: true,
         fallen_tree_chance: 14,
+        soil: Some(PODZOL_AREA),
     },
     ForestEntry {
         wood: Wood::Hickory,
@@ -210,6 +220,7 @@ pub static FOREST_ENTRIES: [ForestEntry; 19] = [
         fallen_leaves: true,
         bush: true,
         fallen_tree_chance: 14,
+        soil: Some(ALFISOL_AREA),
     },
     ForestEntry {
         wood: Wood::Kapok,
@@ -235,6 +246,7 @@ pub static FOREST_ENTRIES: [ForestEntry; 19] = [
         fallen_leaves: true,
         bush: true,
         fallen_tree_chance: 14,
+        soil: Some(DUFF_AREA),
     },
     ForestEntry {
         wood: Wood::Maple,
@@ -260,6 +272,7 @@ pub static FOREST_ENTRIES: [ForestEntry; 19] = [
         fallen_leaves: true,
         bush: true,
         fallen_tree_chance: 14,
+        soil: Some(ALFISOL_AREA),
     },
     ForestEntry {
         wood: Wood::Oak,
@@ -285,6 +298,7 @@ pub static FOREST_ENTRIES: [ForestEntry; 19] = [
         fallen_leaves: true,
         bush: true,
         fallen_tree_chance: 14,
+        soil: Some(ALFISOL_AREA),
     },
     ForestEntry {
         wood: Wood::Palm,
@@ -310,6 +324,7 @@ pub static FOREST_ENTRIES: [ForestEntry; 19] = [
         fallen_leaves: false,
         bush: false,
         fallen_tree_chance: 14,
+        soil: Some(DUFF_AREA),
     },
     ForestEntry {
         wood: Wood::Pine,
@@ -335,6 +350,7 @@ pub static FOREST_ENTRIES: [ForestEntry; 19] = [
         fallen_leaves: true,
         bush: true,
         fallen_tree_chance: 14,
+        soil: Some(PODZOL_AREA),
     },
     ForestEntry {
         wood: Wood::Rosewood,
@@ -360,6 +376,7 @@ pub static FOREST_ENTRIES: [ForestEntry; 19] = [
         fallen_leaves: true,
         bush: false,
         fallen_tree_chance: 14,
+        soil: Some(DUFF_AREA),
     },
     ForestEntry {
         wood: Wood::Sequoia,
@@ -385,6 +402,7 @@ pub static FOREST_ENTRIES: [ForestEntry; 19] = [
         fallen_leaves: true,
         bush: true,
         fallen_tree_chance: 14,
+        soil: Some(PODZOL_AREA),
     },
     ForestEntry {
         wood: Wood::Spruce,
@@ -410,6 +428,7 @@ pub static FOREST_ENTRIES: [ForestEntry; 19] = [
         fallen_leaves: true,
         bush: true,
         fallen_tree_chance: 14,
+        soil: Some(PODZOL_AREA),
     },
     ForestEntry {
         wood: Wood::Sycamore,
@@ -435,6 +454,7 @@ pub static FOREST_ENTRIES: [ForestEntry; 19] = [
         fallen_leaves: true,
         bush: false,
         fallen_tree_chance: 14,
+        soil: Some(ALFISOL_AREA),
     },
     ForestEntry {
         wood: Wood::WhiteCedar,
@@ -460,6 +480,7 @@ pub static FOREST_ENTRIES: [ForestEntry; 19] = [
         fallen_leaves: true,
         bush: true,
         fallen_tree_chance: 14,
+        soil: Some(PODZOL_AREA),
     },
     ForestEntry {
         wood: Wood::Willow,
@@ -485,8 +506,535 @@ pub static FOREST_ENTRIES: [ForestEntry; 19] = [
         fallen_leaves: true,
         bush: true,
         fallen_tree_chance: 0,
+        soil: Some(DUFF_AREA),
     },
 ];
+
+/// The dead forest's species (TFC's `#tfc:dead_forest_trees` tag), in the tag's order.
+pub static DEAD_FOREST_ENTRIES: [ForestEntry; 19] = [
+    ForestEntry {
+        wood: Wood::Acacia,
+        climate: Climate {
+            min_temperature: 10.4,
+            max_temperature: 40.0,
+            min_groundwater: 90.0,
+            max_groundwater: 500.0,
+            min_rain_variance: 0.4,
+            max_rain_variance: 0.85,
+            rain_variance_absolute: true,
+            min_elevation: -64,
+            max_elevation: 320,
+        },
+        normal: &ACACIA,
+        dead: &ACACIA_DEAD,
+        old_growth: &ACACIA_LARGE,
+        krummholz: false,
+        old_growth_chance: 6,
+        spoiler_old_growth_chance: 200,
+        dead_chance: 1,
+        floating: false,
+        fallen_leaves: true,
+        bush: true,
+        fallen_tree_chance: 8,
+        soil: Some(DUFF_AREA),
+    },
+    ForestEntry {
+        wood: Wood::Ash,
+        climate: Climate {
+            min_temperature: 1.4,
+            max_temperature: 15.8,
+            min_groundwater: 60.0,
+            max_groundwater: 380.0,
+            min_rain_variance: -0.2,
+            max_rain_variance: 1.0,
+            rain_variance_absolute: false,
+            min_elevation: -64,
+            max_elevation: 320,
+        },
+        normal: &ASH,
+        dead: &ASH_DEAD,
+        old_growth: &ASH_LARGE,
+        krummholz: false,
+        old_growth_chance: 6,
+        spoiler_old_growth_chance: 200,
+        dead_chance: 1,
+        floating: false,
+        fallen_leaves: true,
+        bush: true,
+        fallen_tree_chance: 8,
+        soil: Some(ALFISOL_AREA),
+    },
+    ForestEntry {
+        wood: Wood::Aspen,
+        climate: Climate {
+            min_temperature: -14.2,
+            max_temperature: 5.0,
+            min_groundwater: 350.0,
+            max_groundwater: 500.0,
+            min_rain_variance: -0.65,
+            max_rain_variance: 1.0,
+            rain_variance_absolute: false,
+            min_elevation: -64,
+            max_elevation: 320,
+        },
+        normal: &ASPEN,
+        dead: &ASPEN_DEAD,
+        old_growth: &ASPEN_LARGE,
+        krummholz: true,
+        old_growth_chance: 1,
+        spoiler_old_growth_chance: 200,
+        dead_chance: 1,
+        floating: false,
+        fallen_leaves: true,
+        bush: true,
+        fallen_tree_chance: 8,
+        soil: Some(DUFF_AREA),
+    },
+    ForestEntry {
+        wood: Wood::Birch,
+        climate: Climate {
+            min_temperature: -9.4,
+            max_temperature: 8.6,
+            min_groundwater: 125.0,
+            max_groundwater: 360.0,
+            min_rain_variance: -0.6,
+            max_rain_variance: 0.8,
+            rain_variance_absolute: false,
+            min_elevation: -64,
+            max_elevation: 320,
+        },
+        normal: &BIRCH,
+        dead: &BIRCH_DEAD,
+        old_growth: &BIRCH,
+        krummholz: false,
+        old_growth_chance: 1,
+        spoiler_old_growth_chance: 200,
+        dead_chance: 1,
+        floating: false,
+        fallen_leaves: true,
+        bush: true,
+        fallen_tree_chance: 8,
+        soil: Some(ALFISOL_AREA),
+    },
+    ForestEntry {
+        wood: Wood::Blackwood,
+        climate: Climate {
+            min_temperature: 10.4,
+            max_temperature: 40.0,
+            min_groundwater: 35.0,
+            max_groundwater: 215.0,
+            min_rain_variance: -1.0,
+            max_rain_variance: 1.0,
+            rain_variance_absolute: false,
+            min_elevation: -64,
+            max_elevation: 320,
+        },
+        normal: &BLACKWOOD,
+        dead: &BLACKWOOD_DEAD,
+        old_growth: &BLACKWOOD_LARGE,
+        krummholz: false,
+        old_growth_chance: 6,
+        spoiler_old_growth_chance: 200,
+        dead_chance: 1,
+        floating: false,
+        fallen_leaves: true,
+        bush: true,
+        fallen_tree_chance: 8,
+        soil: Some(DUFF_AREA),
+    },
+    ForestEntry {
+        wood: Wood::Chestnut,
+        climate: Climate {
+            min_temperature: -0.4,
+            max_temperature: 14.0,
+            min_groundwater: 150.0,
+            max_groundwater: 340.0,
+            min_rain_variance: -0.2,
+            max_rain_variance: 1.0,
+            rain_variance_absolute: false,
+            min_elevation: -64,
+            max_elevation: 320,
+        },
+        normal: &CHESTNUT,
+        dead: &CHESTNUT_DEAD,
+        old_growth: &CHESTNUT_LARGE,
+        krummholz: false,
+        old_growth_chance: 6,
+        spoiler_old_growth_chance: 200,
+        dead_chance: 1,
+        floating: false,
+        fallen_leaves: true,
+        bush: true,
+        fallen_tree_chance: 8,
+        soil: Some(ALFISOL_AREA),
+    },
+    ForestEntry {
+        wood: Wood::DouglasFir,
+        climate: Climate {
+            min_temperature: -14.2,
+            max_temperature: 8.6,
+            min_groundwater: 270.0,
+            max_groundwater: 500.0,
+            min_rain_variance: -1.0,
+            max_rain_variance: 0.1,
+            rain_variance_absolute: false,
+            min_elevation: -64,
+            max_elevation: 320,
+        },
+        normal: &DOUGLAS_FIR,
+        dead: &DOUGLAS_FIR_DEAD,
+        old_growth: &DOUGLAS_FIR_LARGE,
+        krummholz: true,
+        old_growth_chance: 6,
+        spoiler_old_growth_chance: 200,
+        dead_chance: 1,
+        floating: false,
+        fallen_leaves: true,
+        bush: true,
+        fallen_tree_chance: 8,
+        soil: Some(PODZOL_AREA),
+    },
+    ForestEntry {
+        wood: Wood::Hickory,
+        climate: Climate {
+            min_temperature: 6.8,
+            max_temperature: 17.6,
+            min_groundwater: 210.0,
+            max_groundwater: 500.0,
+            min_rain_variance: -0.4,
+            max_rain_variance: 0.6,
+            rain_variance_absolute: false,
+            min_elevation: -64,
+            max_elevation: 320,
+        },
+        normal: &HICKORY,
+        dead: &HICKORY_DEAD,
+        old_growth: &HICKORY_LARGE,
+        krummholz: false,
+        old_growth_chance: 6,
+        spoiler_old_growth_chance: 200,
+        dead_chance: 1,
+        floating: false,
+        fallen_leaves: true,
+        bush: true,
+        fallen_tree_chance: 8,
+        soil: Some(ALFISOL_AREA),
+    },
+    ForestEntry {
+        wood: Wood::Kapok,
+        climate: Climate {
+            min_temperature: 19.4,
+            max_temperature: 40.0,
+            min_groundwater: 300.0,
+            max_groundwater: 500.0,
+            min_rain_variance: -0.55,
+            max_rain_variance: 0.55,
+            rain_variance_absolute: false,
+            min_elevation: -64,
+            max_elevation: 320,
+        },
+        normal: &KAPOK,
+        dead: &KAPOK_DEAD,
+        old_growth: &KAPOK,
+        krummholz: false,
+        old_growth_chance: 6,
+        spoiler_old_growth_chance: 200,
+        dead_chance: 1,
+        floating: false,
+        fallen_leaves: true,
+        bush: true,
+        fallen_tree_chance: 8,
+        soil: Some(DUFF_AREA),
+    },
+    ForestEntry {
+        wood: Wood::Maple,
+        climate: Climate {
+            min_temperature: -5.8,
+            max_temperature: 10.4,
+            min_groundwater: 200.0,
+            max_groundwater: 450.0,
+            min_rain_variance: -0.8,
+            max_rain_variance: 1.0,
+            rain_variance_absolute: false,
+            min_elevation: -64,
+            max_elevation: 320,
+        },
+        normal: &MAPLE,
+        dead: &MAPLE_DEAD,
+        old_growth: &MAPLE_LARGE,
+        krummholz: false,
+        old_growth_chance: 6,
+        spoiler_old_growth_chance: 200,
+        dead_chance: 1,
+        floating: false,
+        fallen_leaves: true,
+        bush: true,
+        fallen_tree_chance: 8,
+        soil: Some(ALFISOL_AREA),
+    },
+    ForestEntry {
+        wood: Wood::Oak,
+        climate: Climate {
+            min_temperature: -0.4,
+            max_temperature: 17.6,
+            min_groundwater: 210.0,
+            max_groundwater: 500.0,
+            min_rain_variance: -0.5,
+            max_rain_variance: 0.75,
+            rain_variance_absolute: false,
+            min_elevation: -64,
+            max_elevation: 320,
+        },
+        normal: &OAK,
+        dead: &OAK_DEAD,
+        old_growth: &OAK,
+        krummholz: false,
+        old_growth_chance: 6,
+        spoiler_old_growth_chance: 200,
+        dead_chance: 1,
+        floating: false,
+        fallen_leaves: true,
+        bush: true,
+        fallen_tree_chance: 8,
+        soil: Some(ALFISOL_AREA),
+    },
+    ForestEntry {
+        wood: Wood::Palm,
+        climate: Climate {
+            min_temperature: 17.6,
+            max_temperature: 40.0,
+            min_groundwater: 150.0,
+            max_groundwater: 330.0,
+            min_rain_variance: -0.7,
+            max_rain_variance: 0.7,
+            rain_variance_absolute: false,
+            min_elevation: -64,
+            max_elevation: 320,
+        },
+        normal: &PALM,
+        dead: &PALM_DEAD,
+        old_growth: &PALM,
+        krummholz: false,
+        old_growth_chance: 6,
+        spoiler_old_growth_chance: 200,
+        dead_chance: 1,
+        floating: false,
+        fallen_leaves: false,
+        bush: false,
+        fallen_tree_chance: 8,
+        soil: Some(DUFF_AREA),
+    },
+    ForestEntry {
+        wood: Wood::Pine,
+        climate: Climate {
+            min_temperature: -14.2,
+            max_temperature: 12.2,
+            min_groundwater: 90.0,
+            max_groundwater: 320.0,
+            min_rain_variance: -1.0,
+            max_rain_variance: 0.75,
+            rain_variance_absolute: false,
+            min_elevation: -64,
+            max_elevation: 320,
+        },
+        normal: &PINE,
+        dead: &PINE_DEAD,
+        old_growth: &PINE_LARGE,
+        krummholz: true,
+        old_growth_chance: 1,
+        spoiler_old_growth_chance: 200,
+        dead_chance: 1,
+        floating: false,
+        fallen_leaves: true,
+        bush: true,
+        fallen_tree_chance: 8,
+        soil: Some(PODZOL_AREA),
+    },
+    ForestEntry {
+        wood: Wood::Rosewood,
+        climate: Climate {
+            min_temperature: 12.2,
+            max_temperature: 40.0,
+            min_groundwater: 200.0,
+            max_groundwater: 500.0,
+            min_rain_variance: 0.65,
+            max_rain_variance: 1.0,
+            rain_variance_absolute: true,
+            min_elevation: -64,
+            max_elevation: 320,
+        },
+        normal: &ROSEWOOD,
+        dead: &ROSEWOOD_DEAD,
+        old_growth: &ROSEWOOD_LARGE,
+        krummholz: false,
+        old_growth_chance: 6,
+        spoiler_old_growth_chance: 200,
+        dead_chance: 1,
+        floating: false,
+        fallen_leaves: true,
+        bush: false,
+        fallen_tree_chance: 8,
+        soil: Some(DUFF_AREA),
+    },
+    ForestEntry {
+        wood: Wood::Sequoia,
+        climate: Climate {
+            min_temperature: 5.0,
+            max_temperature: 14.0,
+            min_groundwater: 215.0,
+            max_groundwater: 500.0,
+            min_rain_variance: -1.0,
+            max_rain_variance: -0.4,
+            rain_variance_absolute: false,
+            min_elevation: -64,
+            max_elevation: 320,
+        },
+        normal: &SEQUOIA,
+        dead: &SEQUOIA_DEAD,
+        old_growth: &SEQUOIA_LARGE,
+        krummholz: false,
+        old_growth_chance: 3,
+        spoiler_old_growth_chance: 200,
+        dead_chance: 1,
+        floating: false,
+        fallen_leaves: true,
+        bush: true,
+        fallen_tree_chance: 8,
+        soil: Some(PODZOL_AREA),
+    },
+    ForestEntry {
+        wood: Wood::Spruce,
+        climate: Climate {
+            min_temperature: -16.0,
+            max_temperature: -4.0,
+            min_groundwater: 220.0,
+            max_groundwater: 500.0,
+            min_rain_variance: -1.0,
+            max_rain_variance: 1.0,
+            rain_variance_absolute: false,
+            min_elevation: -64,
+            max_elevation: 320,
+        },
+        normal: &SPRUCE,
+        dead: &SPRUCE_DEAD,
+        old_growth: &SPRUCE_LARGE,
+        krummholz: true,
+        old_growth_chance: 6,
+        spoiler_old_growth_chance: 200,
+        dead_chance: 1,
+        floating: false,
+        fallen_leaves: true,
+        bush: true,
+        fallen_tree_chance: 8,
+        soil: Some(PODZOL_AREA),
+    },
+    ForestEntry {
+        wood: Wood::Sycamore,
+        climate: Climate {
+            min_temperature: -4.0,
+            max_temperature: 17.6,
+            min_groundwater: 330.0,
+            max_groundwater: 500.0,
+            min_rain_variance: -0.15,
+            max_rain_variance: 1.0,
+            rain_variance_absolute: false,
+            min_elevation: -64,
+            max_elevation: 320,
+        },
+        normal: &SYCAMORE,
+        dead: &SYCAMORE_DEAD,
+        old_growth: &SYCAMORE_LARGE,
+        krummholz: false,
+        old_growth_chance: 6,
+        spoiler_old_growth_chance: 200,
+        dead_chance: 1,
+        floating: false,
+        fallen_leaves: true,
+        bush: false,
+        fallen_tree_chance: 8,
+        soil: Some(ALFISOL_AREA),
+    },
+    ForestEntry {
+        wood: Wood::WhiteCedar,
+        climate: Climate {
+            min_temperature: -14.2,
+            max_temperature: 3.2,
+            min_groundwater: 100.0,
+            max_groundwater: 285.0,
+            min_rain_variance: -0.45,
+            max_rain_variance: 0.65,
+            rain_variance_absolute: false,
+            min_elevation: -64,
+            max_elevation: 320,
+        },
+        normal: &WHITE_CEDAR,
+        dead: &WHITE_CEDAR_DEAD,
+        old_growth: &WHITE_CEDAR_LARGE,
+        krummholz: true,
+        old_growth_chance: 6,
+        spoiler_old_growth_chance: 200,
+        dead_chance: 1,
+        floating: false,
+        fallen_leaves: true,
+        bush: true,
+        fallen_tree_chance: 8,
+        soil: Some(PODZOL_AREA),
+    },
+    ForestEntry {
+        wood: Wood::Willow,
+        climate: Climate {
+            min_temperature: 8.6,
+            max_temperature: 26.6,
+            min_groundwater: 330.0,
+            max_groundwater: 500.0,
+            min_rain_variance: -0.55,
+            max_rain_variance: 1.0,
+            rain_variance_absolute: false,
+            min_elevation: -64,
+            max_elevation: 320,
+        },
+        normal: &WILLOW,
+        dead: &WILLOW_DEAD,
+        old_growth: &WILLOW_LARGE,
+        krummholz: false,
+        old_growth_chance: 6,
+        spoiler_old_growth_chance: 200,
+        dead_chance: 1,
+        floating: false,
+        fallen_leaves: true,
+        bush: true,
+        fallen_tree_chance: 8,
+        soil: Some(DUFF_AREA),
+    },
+];
+
+/// The mangrove forest's species (TFC's `#tfc:mangrove_forest_trees` tag), in the tag's order.
+pub static MANGROVE_FOREST_ENTRIES: [ForestEntry; 1] = [ForestEntry {
+    wood: Wood::Mangrove,
+    climate: Climate {
+        min_temperature: 15.8,
+        max_temperature: 40.0,
+        min_groundwater: 200.0,
+        max_groundwater: 500.0,
+        min_rain_variance: -1.0,
+        max_rain_variance: 1.0,
+        rain_variance_absolute: false,
+        min_elevation: -64,
+        max_elevation: 320,
+    },
+    normal: &MANGROVE,
+    dead: &MANGROVE_DEAD,
+    old_growth: &MANGROVE,
+    krummholz: false,
+    old_growth_chance: 6,
+    spoiler_old_growth_chance: 200,
+    dead_chance: 75,
+    floating: true,
+    fallen_leaves: true,
+    bush: true,
+    fallen_tree_chance: 14,
+    soil: None,
+}];
 
 static ACACIA: Tree = Tree::Random {
     templates: &[
@@ -532,6 +1080,7 @@ static ACACIA: Tree = Tree::Random {
         height: 3,
         ground: Ground::Normal,
     },
+    roots: None,
 };
 static ACACIA_DEAD: Tree = Tree::Random {
     templates: &[
@@ -548,6 +1097,7 @@ static ACACIA_DEAD: Tree = Tree::Random {
         height: 6,
         ground: Ground::Submerged,
     },
+    roots: None,
 };
 static ACACIA_LARGE: Tree = Tree::Random {
     templates: &[
@@ -569,6 +1119,7 @@ static ACACIA_LARGE: Tree = Tree::Random {
         height: 5,
         ground: Ground::Normal,
     },
+    roots: None,
 };
 static ASH: Tree = Tree::Random {
     templates: &[
@@ -600,6 +1151,7 @@ static ASH: Tree = Tree::Random {
         height: 5,
         ground: Ground::Normal,
     },
+    roots: None,
 };
 static ASH_DEAD: Tree = Tree::Random {
     templates: &[
@@ -616,6 +1168,7 @@ static ASH_DEAD: Tree = Tree::Random {
         height: 9,
         ground: Ground::Submerged,
     },
+    roots: None,
 };
 static ASH_LARGE: Tree = Tree::Random {
     templates: &[
@@ -638,6 +1191,7 @@ static ASH_LARGE: Tree = Tree::Random {
         height: 5,
         ground: Ground::Normal,
     },
+    roots: None,
 };
 static ASPEN: Tree = Tree::Random {
     templates: &[
@@ -669,6 +1223,7 @@ static ASPEN: Tree = Tree::Random {
         height: 7,
         ground: Ground::Normal,
     },
+    roots: None,
 };
 static ASPEN_DEAD: Tree = Tree::Random {
     templates: &[
@@ -685,6 +1240,7 @@ static ASPEN_DEAD: Tree = Tree::Random {
         height: 9,
         ground: Ground::Submerged,
     },
+    roots: None,
 };
 static ASPEN_LARGE: Tree = Tree::Random {
     templates: &[
@@ -707,6 +1263,7 @@ static ASPEN_LARGE: Tree = Tree::Random {
         height: 10,
         ground: Ground::Normal,
     },
+    roots: None,
 };
 static BIRCH: Tree = Tree::Random {
     templates: &[
@@ -728,6 +1285,7 @@ static BIRCH: Tree = Tree::Random {
         height: 5,
         ground: Ground::Normal,
     },
+    roots: None,
 };
 static BIRCH_DEAD: Tree = Tree::Random {
     templates: &[
@@ -744,6 +1302,7 @@ static BIRCH_DEAD: Tree = Tree::Random {
         height: 9,
         ground: Ground::Submerged,
     },
+    roots: None,
 };
 static BLACKWOOD: Tree = Tree::Random {
     templates: &[
@@ -764,6 +1323,7 @@ static BLACKWOOD: Tree = Tree::Random {
         height: 5,
         ground: Ground::Normal,
     },
+    roots: None,
 };
 static BLACKWOOD_DEAD: Tree = Tree::Random {
     templates: &[
@@ -780,6 +1340,7 @@ static BLACKWOOD_DEAD: Tree = Tree::Random {
         height: 6,
         ground: Ground::Submerged,
     },
+    roots: None,
 };
 static BLACKWOOD_LARGE: Tree = Tree::Random {
     templates: &[
@@ -800,6 +1361,7 @@ static BLACKWOOD_LARGE: Tree = Tree::Random {
         height: 5,
         ground: Ground::Normal,
     },
+    roots: None,
 };
 static CHESTNUT: Tree = Tree::Random {
     templates: &[
@@ -821,6 +1383,7 @@ static CHESTNUT: Tree = Tree::Random {
         height: 5,
         ground: Ground::Normal,
     },
+    roots: None,
 };
 static CHESTNUT_DEAD: Tree = Tree::Random {
     templates: &[
@@ -837,6 +1400,7 @@ static CHESTNUT_DEAD: Tree = Tree::Random {
         height: 6,
         ground: Ground::Submerged,
     },
+    roots: None,
 };
 static CHESTNUT_LARGE: Tree = Tree::Random {
     templates: &[
@@ -852,6 +1416,7 @@ static CHESTNUT_LARGE: Tree = Tree::Random {
         height: 5,
         ground: Ground::Normal,
     },
+    roots: None,
 };
 static DOUGLAS_FIR: Tree = Tree::Random {
     templates: &[
@@ -872,6 +1437,7 @@ static DOUGLAS_FIR: Tree = Tree::Random {
         height: 2,
         ground: Ground::Normal,
     },
+    roots: None,
 };
 static DOUGLAS_FIR_DEAD: Tree = Tree::Random {
     templates: &[
@@ -888,6 +1454,7 @@ static DOUGLAS_FIR_DEAD: Tree = Tree::Random {
         height: 9,
         ground: Ground::Submerged,
     },
+    roots: None,
 };
 static DOUGLAS_FIR_LARGE: Tree = Tree::Stacked {
     layers: &[
@@ -918,6 +1485,7 @@ static DOUGLAS_FIR_LARGE: Tree = Tree::Stacked {
         height: 7,
         ground: Ground::Normal,
     },
+    roots: None,
 };
 static HICKORY: Tree = Tree::Random {
     templates: &[
@@ -943,6 +1511,7 @@ static HICKORY: Tree = Tree::Random {
         height: 5,
         ground: Ground::Normal,
     },
+    roots: None,
 };
 static HICKORY_DEAD: Tree = Tree::Random {
     templates: &[
@@ -959,6 +1528,7 @@ static HICKORY_DEAD: Tree = Tree::Random {
         height: 9,
         ground: Ground::Submerged,
     },
+    roots: None,
 };
 static HICKORY_LARGE: Tree = Tree::Random {
     templates: &[
@@ -975,6 +1545,7 @@ static HICKORY_LARGE: Tree = Tree::Random {
         height: 9,
         ground: Ground::Normal,
     },
+    roots: None,
 };
 static KAPOK: Tree = Tree::Random {
     templates: &[
@@ -1002,6 +1573,12 @@ static KAPOK: Tree = Tree::Random {
         height: 5,
         ground: Ground::ShallowWater,
     },
+    roots: Some(RootSystem {
+        width: 4,
+        height: 6,
+        tries: 20,
+        special: None,
+    }),
 };
 static KAPOK_DEAD: Tree = Tree::Random {
     templates: &[
@@ -1016,6 +1593,7 @@ static KAPOK_DEAD: Tree = Tree::Random {
         height: 9,
         ground: Ground::Submerged,
     },
+    roots: None,
 };
 static MAPLE: Tree = Tree::Random {
     templates: &[
@@ -1049,6 +1627,7 @@ static MAPLE: Tree = Tree::Random {
         height: 5,
         ground: Ground::Normal,
     },
+    roots: None,
 };
 static MAPLE_DEAD: Tree = Tree::Random {
     templates: &[
@@ -1065,6 +1644,7 @@ static MAPLE_DEAD: Tree = Tree::Random {
         height: 6,
         ground: Ground::Submerged,
     },
+    roots: None,
 };
 static MAPLE_LARGE: Tree = Tree::Random {
     templates: &[
@@ -1081,6 +1661,7 @@ static MAPLE_LARGE: Tree = Tree::Random {
         height: 5,
         ground: Ground::Normal,
     },
+    roots: None,
 };
 static OAK: Tree = Tree::Random {
     templates: &[
@@ -1099,6 +1680,7 @@ static OAK: Tree = Tree::Random {
         height: 5,
         ground: Ground::Normal,
     },
+    roots: None,
 };
 static OAK_DEAD: Tree = Tree::Random {
     templates: &[
@@ -1115,6 +1697,7 @@ static OAK_DEAD: Tree = Tree::Random {
         height: 6,
         ground: Ground::Submerged,
     },
+    roots: None,
 };
 static PALM: Tree = Tree::Random {
     templates: &[
@@ -1132,6 +1715,7 @@ static PALM: Tree = Tree::Random {
         height: 5,
         ground: Ground::Sand,
     },
+    roots: None,
 };
 static PALM_DEAD: Tree = Tree::Random {
     templates: &[TemplateId(289), TemplateId(290), TemplateId(291)],
@@ -1141,6 +1725,7 @@ static PALM_DEAD: Tree = Tree::Random {
         height: 3,
         ground: Ground::Submerged,
     },
+    roots: None,
 };
 static PINE: Tree = Tree::Random {
     templates: &[
@@ -1165,6 +1750,7 @@ static PINE: Tree = Tree::Random {
         height: 3,
         ground: Ground::Normal,
     },
+    roots: None,
 };
 static PINE_DEAD: Tree = Tree::Random {
     templates: &[
@@ -1181,6 +1767,7 @@ static PINE_DEAD: Tree = Tree::Random {
         height: 9,
         ground: Ground::Submerged,
     },
+    roots: None,
 };
 static PINE_LARGE: Tree = Tree::Random {
     templates: &[
@@ -1205,6 +1792,7 @@ static PINE_LARGE: Tree = Tree::Random {
         height: 5,
         ground: Ground::Normal,
     },
+    roots: None,
 };
 static ROSEWOOD: Tree = Tree::Random {
     templates: &[
@@ -1233,6 +1821,7 @@ static ROSEWOOD: Tree = Tree::Random {
         height: 9,
         ground: Ground::Normal,
     },
+    roots: None,
 };
 static ROSEWOOD_DEAD: Tree = Tree::Random {
     templates: &[
@@ -1249,6 +1838,7 @@ static ROSEWOOD_DEAD: Tree = Tree::Random {
         height: 9,
         ground: Ground::Submerged,
     },
+    roots: None,
 };
 static ROSEWOOD_LARGE: Tree = Tree::Random {
     templates: &[
@@ -1267,6 +1857,7 @@ static ROSEWOOD_LARGE: Tree = Tree::Random {
         height: 9,
         ground: Ground::Normal,
     },
+    roots: None,
 };
 static SEQUOIA: Tree = Tree::Random {
     templates: &[
@@ -1284,6 +1875,12 @@ static SEQUOIA: Tree = Tree::Random {
         height: 3,
         ground: Ground::Normal,
     },
+    roots: Some(RootSystem {
+        width: 4,
+        height: 2,
+        tries: 15,
+        special: None,
+    }),
 };
 static SEQUOIA_DEAD: Tree = Tree::Random {
     templates: &[
@@ -1300,6 +1897,12 @@ static SEQUOIA_DEAD: Tree = Tree::Random {
         height: 9,
         ground: Ground::Submerged,
     },
+    roots: Some(RootSystem {
+        width: 4,
+        height: 2,
+        tries: 15,
+        special: None,
+    }),
 };
 static SEQUOIA_LARGE: Tree = Tree::Stacked {
     layers: &[
@@ -1330,6 +1933,12 @@ static SEQUOIA_LARGE: Tree = Tree::Stacked {
         height: 7,
         ground: Ground::Normal,
     },
+    roots: Some(RootSystem {
+        width: 6,
+        height: 3,
+        tries: 33,
+        special: None,
+    }),
 };
 static SPRUCE: Tree = Tree::Random {
     templates: &[
@@ -1351,6 +1960,7 @@ static SPRUCE: Tree = Tree::Random {
         height: 3,
         ground: Ground::Normal,
     },
+    roots: None,
 };
 static SPRUCE_DEAD: Tree = Tree::Random {
     templates: &[
@@ -1367,6 +1977,7 @@ static SPRUCE_DEAD: Tree = Tree::Random {
         height: 9,
         ground: Ground::Submerged,
     },
+    roots: None,
 };
 static SPRUCE_LARGE: Tree = Tree::Random {
     templates: &[
@@ -1393,6 +2004,7 @@ static SPRUCE_LARGE: Tree = Tree::Random {
         height: 3,
         ground: Ground::Normal,
     },
+    roots: None,
 };
 static SYCAMORE: Tree = Tree::Random {
     templates: &[
@@ -1413,6 +2025,7 @@ static SYCAMORE: Tree = Tree::Random {
         height: 5,
         ground: Ground::ShallowWater,
     },
+    roots: None,
 };
 static SYCAMORE_DEAD: Tree = Tree::Random {
     templates: &[
@@ -1429,6 +2042,7 @@ static SYCAMORE_DEAD: Tree = Tree::Random {
         height: 6,
         ground: Ground::ShallowWater,
     },
+    roots: None,
 };
 static SYCAMORE_LARGE: Tree = Tree::Random {
     templates: &[
@@ -1449,6 +2063,7 @@ static SYCAMORE_LARGE: Tree = Tree::Random {
         height: 5,
         ground: Ground::ShallowWater,
     },
+    roots: None,
 };
 static WHITE_CEDAR: Tree = Tree::Overlay {
     base: TemplateId(394),
@@ -1465,6 +2080,7 @@ static WHITE_CEDAR: Tree = Tree::Overlay {
         height: 5,
         ground: Ground::Normal,
     },
+    roots: None,
 };
 static WHITE_CEDAR_DEAD: Tree = Tree::Random {
     templates: &[
@@ -1481,6 +2097,7 @@ static WHITE_CEDAR_DEAD: Tree = Tree::Random {
         height: 9,
         ground: Ground::Submerged,
     },
+    roots: None,
 };
 static WHITE_CEDAR_LARGE: Tree = Tree::Overlay {
     base: TemplateId(402),
@@ -1497,6 +2114,7 @@ static WHITE_CEDAR_LARGE: Tree = Tree::Overlay {
         height: 9,
         ground: Ground::Normal,
     },
+    roots: None,
 };
 static WILLOW: Tree = Tree::Random {
     templates: &[
@@ -1514,6 +2132,12 @@ static WILLOW: Tree = Tree::Random {
         height: 3,
         ground: Ground::ShallowWater,
     },
+    roots: Some(RootSystem {
+        width: 4,
+        height: 2,
+        tries: 15,
+        special: None,
+    }),
 };
 static WILLOW_DEAD: Tree = Tree::Random {
     templates: &[TemplateId(411), TemplateId(412), TemplateId(413)],
@@ -1523,6 +2147,12 @@ static WILLOW_DEAD: Tree = Tree::Random {
         height: 3,
         ground: Ground::Submerged,
     },
+    roots: Some(RootSystem {
+        width: 4,
+        height: 2,
+        tries: 20,
+        special: None,
+    }),
 };
 static WILLOW_LARGE: Tree = Tree::Random {
     templates: &[
@@ -1547,11 +2177,60 @@ static WILLOW_LARGE: Tree = Tree::Random {
         height: 3,
         ground: Ground::ShallowWater,
     },
+    roots: Some(RootSystem {
+        width: 5,
+        height: 4,
+        tries: 20,
+        special: None,
+    }),
+};
+static MANGROVE: Tree = Tree::Random {
+    templates: &[
+        TemplateId(428),
+        TemplateId(429),
+        TemplateId(430),
+        TemplateId(431),
+        TemplateId(432),
+        TemplateId(433),
+        TemplateId(434),
+        TemplateId(435),
+        TemplateId(436),
+        TemplateId(437),
+        TemplateId(438),
+        TemplateId(439),
+    ],
+    trunk: None,
+    placement: TreePlacement {
+        width: 1,
+        height: 3,
+        ground: Ground::Floating,
+    },
+    roots: Some(RootSystem {
+        width: 15,
+        height: 8,
+        tries: 1,
+        special: Some(0.2),
+    }),
+};
+static MANGROVE_DEAD: Tree = Tree::Random {
+    templates: &[TemplateId(440), TemplateId(441), TemplateId(442)],
+    trunk: None,
+    placement: TreePlacement {
+        width: 2,
+        height: 3,
+        ground: Ground::SubmergedAllowSaltwater,
+    },
+    roots: Some(RootSystem {
+        width: 4,
+        height: 2,
+        tries: 13,
+        special: None,
+    }),
 };
 
 /// Every template the trees use, by [`TemplateId`]: its name (`<folder>/<file>`, as
 /// TFC names them) and its NBT file, gzipped as TFC ships it.
-pub static TEMPLATE_FILES: [(&str, &[u8]); 428] = [
+pub static TEMPLATE_FILES: [(&str, &[u8]); 443] = [
     (
         "acacia/1",
         include_bytes!("../../assets/structure/acacia/1.nbt"),
@@ -3212,5 +3891,65 @@ pub static TEMPLATE_FILES: [(&str, &[u8]); 428] = [
     (
         "willow_large/14",
         include_bytes!("../../assets/structure/willow_large/14.nbt"),
+    ),
+    (
+        "mangrove/1",
+        include_bytes!("../../assets/structure/mangrove/1.nbt"),
+    ),
+    (
+        "mangrove/2",
+        include_bytes!("../../assets/structure/mangrove/2.nbt"),
+    ),
+    (
+        "mangrove/3",
+        include_bytes!("../../assets/structure/mangrove/3.nbt"),
+    ),
+    (
+        "mangrove/4",
+        include_bytes!("../../assets/structure/mangrove/4.nbt"),
+    ),
+    (
+        "mangrove/5",
+        include_bytes!("../../assets/structure/mangrove/5.nbt"),
+    ),
+    (
+        "mangrove/6",
+        include_bytes!("../../assets/structure/mangrove/6.nbt"),
+    ),
+    (
+        "mangrove/7",
+        include_bytes!("../../assets/structure/mangrove/7.nbt"),
+    ),
+    (
+        "mangrove/8",
+        include_bytes!("../../assets/structure/mangrove/8.nbt"),
+    ),
+    (
+        "mangrove/9",
+        include_bytes!("../../assets/structure/mangrove/9.nbt"),
+    ),
+    (
+        "mangrove/10",
+        include_bytes!("../../assets/structure/mangrove/10.nbt"),
+    ),
+    (
+        "mangrove/11",
+        include_bytes!("../../assets/structure/mangrove/11.nbt"),
+    ),
+    (
+        "mangrove/12",
+        include_bytes!("../../assets/structure/mangrove/12.nbt"),
+    ),
+    (
+        "mangrove_dead/1",
+        include_bytes!("../../assets/structure/mangrove_dead/1.nbt"),
+    ),
+    (
+        "mangrove_dead/2",
+        include_bytes!("../../assets/structure/mangrove_dead/2.nbt"),
+    ),
+    (
+        "mangrove_dead/3",
+        include_bytes!("../../assets/structure/mangrove_dead/3.nbt"),
     ),
 ];

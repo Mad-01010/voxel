@@ -23,7 +23,7 @@ pub fn quad_indices(quads: u32) -> Vec<u32> {
         .collect()
 }
 
-/// A chunk's geometry, split by how it's drawn.
+/// A chunk's or a section's geometry, split by how it's drawn.
 ///
 /// Opaque and cutout faces go in the main pass with depth writes; translucent faces
 /// (water) go in a second, blended pass after it. So each chunk keeps them apart.
@@ -39,13 +39,6 @@ impl MeshData {
     /// How many quads there are: a quarter of the vertices.
     pub fn quad_count(&self) -> u32 {
         (self.vertices.len() / 4) as u32
-    }
-}
-
-impl ChunkMesh {
-    /// Whether there's nothing to draw at all.
-    pub fn is_empty(&self) -> bool {
-        self.opaque.vertices.is_empty() && self.translucent.vertices.is_empty()
     }
 }
 

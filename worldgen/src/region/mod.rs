@@ -25,7 +25,10 @@ mod west_coast;
 
 pub use altitude::{ALTITUDE_BAND_WIDTH, Altitude};
 pub use boundary_types::{divergence, plate_velocity};
-pub use hotspots::HotspotNoise;
+pub use hotspots::{
+    HotspotNoise, active_hot_spots, ancient_hot_spots, dormant_hot_spots, extinct_hot_spots,
+    hot_spot_intensity,
+};
 
 pub use rivers::{MAX_WIDTH, MIN_WIDTH, RIVER_LENGTH, RiverEdge};
 use std::collections::HashMap;
@@ -467,6 +470,11 @@ impl ClimateNoise {
     }
 }
 
+/// Generated regions by `Cell::grid`. Each slot is a `OnceLock`, so the first thread to
+/// ask for a region generates it while any others asking for the same one wait for it
+/// instead of generating it again.
+type RegionCache = RwLock<HashMap<(i32, i32), Arc<OnceLock<Arc<Region>>>>>;
+
 pub struct RegionGenerator {
     seed: u32,
     cells: Cellular2D,
@@ -476,7 +484,7 @@ pub struct RegionGenerator {
     biome_blobs: Cellular2D,
     rock_blobs: Cellular2D,
     /// Finished (or in-progress) regions, keyed by `Cell::grid`. See [`RegionGenerator::region_at`].
-    cache: RwLock<HashMap<(i32, i32), Arc<OnceLock<Arc<Region>>>>>,
+    cache: RegionCache,
     /// How many regions have been generated through the cache (for tests and debugging).
     generated: AtomicUsize,
 }

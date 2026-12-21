@@ -1,0 +1,810 @@
+<!DOCTYPE html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>voxel: a programmer's guide to adding things</title>
+<meta name="claude:search" content="A programmer's guide to the voxel engine and its TerraFirmaCraft worldgen port, written for a human developer. It explains where code lives, how data flows from worldgen to the screen, and walks through three small worked examples: a new block, a worldgen feature and a game system. It is a long-form documentation page with a sidebar contents list, code listings and review questions.">
+<link rel="stylesheet" media="(prefers-color-scheme: light)" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github.min.css">
+<link rel="stylesheet" media="(prefers-color-scheme: dark)" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github-dark.min.css">
+<style>
+  :root {
+    --bg: #fbfaf8; --panel: #f2efe9; --text: #23211e; --muted: #6b665e; --line: #ddd8cf;
+    --accent: #b4511f; --accent-soft: #f6e4d8; --code-bg: #f6f4f0; --good: #2f7a4b; --warn: #a1620f;
+    --font: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    --mono: ui-monospace, "JetBrains Mono", "SFMono-Regular", Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #1a1917; --panel: #242220; --text: #e8e4dd; --muted: #a29c91; --line: #3a3732;
+      --accent: #f0905a; --accent-soft: #3a2a20; --code-bg: #12110f; --good: #6fc48d; --warn: #e0a64f;
+    }
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; scroll-padding-top: 1rem; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.65 var(--font); }
+  .layout { display: grid; grid-template-columns: 17rem minmax(0, 1fr); max-width: 78rem; margin: 0 auto; }
+  nav.toc { position: sticky; top: 0; align-self: start; height: 100vh; overflow-y: auto; padding: 2rem 1rem 2rem 1.5rem; border-right: 1px solid var(--line); font-size: 0.9rem; }
+  nav.toc .brand { font-weight: 700; font-size: 1.05rem; margin-bottom: 1rem; }
+  nav.toc .brand small { display: block; font-weight: 400; color: var(--muted); font-size: 0.8rem; }
+  nav.toc a { display: block; color: var(--muted); text-decoration: none; padding: 0.22rem 0.6rem; border-left: 2px solid transparent; }
+  nav.toc a.sub { padding-left: 1.3rem; font-size: 0.85rem; }
+  nav.toc a:hover { color: var(--text); }
+  nav.toc a.on { color: var(--accent); border-left-color: var(--accent); }
+  main { padding: 2.5rem 2rem 6rem; max-width: 52rem; min-width: 0; }
+  h1 { font-size: 2.1rem; line-height: 1.2; margin: 0 0 0.4rem; }
+  h2 { font-size: 1.55rem; margin: 3.2rem 0 0.8rem; padding-top: 1.2rem; border-top: 1px solid var(--line); }
+  h3 { font-size: 1.15rem; margin: 2rem 0 0.4rem; }
+  p, li { max-width: 46rem; }
+  .lede { color: var(--muted); font-size: 1.1rem; margin-bottom: 1.5rem; }
+  a { color: var(--accent); }
+  code { font-family: var(--mono); font-size: 0.88em; background: var(--code-bg); padding: 0.1em 0.35em; border-radius: 4px; }
+  .codeblock { position: relative; margin: 1rem 0 1.4rem; border: 1px solid var(--line); border-radius: 8px; background: var(--code-bg); overflow: hidden; }
+  .codeblock .cap { display: flex; justify-content: space-between; align-items: center; gap: 1rem; padding: 0.4rem 0.8rem; font: 0.78rem var(--mono); color: var(--muted); border-bottom: 1px solid var(--line); background: var(--panel); }
+  .codeblock button { font: inherit; color: var(--muted); background: none; border: 1px solid var(--line); border-radius: 4px; padding: 0.05rem 0.5rem; cursor: pointer; }
+  .codeblock button:hover { color: var(--text); }
+  .codeblock pre { margin: 0; overflow-x: auto; padding: 0.9rem 1rem; }
+  .codeblock pre code { background: none; padding: 0; font-size: 0.82rem; line-height: 1.5; }
+  .hljs { background: transparent !important; }
+  .callout { margin: 1.2rem 0; padding: 0.8rem 1.1rem; border-radius: 8px; background: var(--panel); border-left: 4px solid var(--accent); }
+  .callout.warn { border-left-color: var(--warn); }
+  .callout.good { border-left-color: var(--good); }
+  .callout > :first-child { margin-top: 0; } .callout > :last-child { margin-bottom: 0; }
+  .callout strong.t { display: block; margin-bottom: 0.2rem; }
+  table { border-collapse: collapse; width: 100%; margin: 1rem 0 1.5rem; font-size: 0.93rem; }
+  th, td { text-align: left; vertical-align: top; padding: 0.5rem 0.7rem; border-bottom: 1px solid var(--line); }
+  th { color: var(--muted); font-weight: 600; font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.04em; }
+  .steps { counter-reset: s; list-style: none; padding: 0; }
+  .steps > li { counter-increment: s; position: relative; padding-left: 2.6rem; margin: 1.6rem 0; }
+  .steps > li::before { content: counter(s); position: absolute; left: 0; top: 0.05rem; width: 1.9rem; height: 1.9rem; border-radius: 50%; background: var(--accent-soft); color: var(--accent); font-weight: 700; display: grid; place-items: center; font-size: 0.9rem; }
+  .steps > li > h4 { margin: 0 0 0.3rem; font-size: 1.02rem; }
+  .flow { display: flex; flex-wrap: wrap; align-items: stretch; gap: 0.4rem; margin: 1.2rem 0; }
+  .flow .box { flex: 1 1 8.5rem; padding: 0.6rem 0.7rem; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); font-size: 0.82rem; line-height: 1.4; }
+  .flow .box b { display: block; font-size: 0.86rem; margin-bottom: 0.15rem; }
+  .flow .box code { font-size: 0.78rem; }
+  .flow .arrow { align-self: center; color: var(--muted); font-size: 1.2rem; }
+  .flow.lane .box.w { border-top: 3px solid #5b8fd0; } .flow.lane .box.e { border-top: 3px solid var(--accent); }
+  .tag { font: 0.72rem var(--mono); padding: 0.08rem 0.4rem; border-radius: 4px; background: var(--accent-soft); color: var(--accent); }
+  details { margin: 0.7rem 0; border: 1px solid var(--line); border-radius: 8px; padding: 0.5rem 1rem; background: var(--panel); }
+  details summary { cursor: pointer; font-weight: 600; }
+  ol.qs li { margin: 0.8rem 0; }
+  footer { margin-top: 4rem; color: var(--muted); font-size: 0.85rem; }
+  @media (max-width: 860px) {
+    .layout { display: block; } nav.toc { position: static; height: auto; border: 0; border-bottom: 1px solid var(--line); }
+    main { padding: 1.5rem 1.1rem 4rem; }
+  }
+</style>
+</head>
+<body>
+<div class="layout">
+<nav class="toc" id="toc" aria-label="Contents"></nav>
+<main>
+
+<h1>Adding things to voxel</h1>
+<p class="lede">A guide for the programmer, not the tool: how the two crates fit together, where each kind of change belongs, and three small worked examples you can follow end to end.</p>
+
+<div class="callout">
+  <strong class="t">How to use this page</strong>
+  <p>Sections 1 to 4 are the map: read them once. Sections 5 to 7 are recipes: follow one when you add something. Section 8 is a checklist and the traps that have bitten before. Section 9 is a set of questions to work through against the real code.</p>
+  <p>The three examples (a <em>Moonstone</em> block, a Moonstone outcrop feature and a chunk-visit counter) are <strong>illustrations</strong>. They aren't in the repository. Everything they touch (file names, functions, signatures) was read from the code as it is today, but I haven't compiled the examples, so expect the compiler to correct a detail or two. Where I give a line number I say so; names drift less than line numbers, so search for the names.</p>
+</div>
+
+<h2 id="map">1. The shape of the project</h2>
+
+<p>Two crates in one Cargo workspace:</p>
+<table>
+  <tr><th>Crate</th><th>What it is</th><th>Knows about</th></tr>
+  <tr><td><code>worldgen/</code> (<code>worldgen</code>)</td><td>The terrain generator: a port of TerraFirmaCraft's world generation. Pure CPU, deterministic from a seed.</td><td>Blocks as <em>data</em> (<code>TerrainBlock</code>), noise, biomes, features. <strong>Nothing</strong> about wgpu, windows or the engine.</td></tr>
+  <tr><td><code>engine/</code> (<code>wgpu-voxel-engine</code>)</td><td>The game: windowing, input, the world you edit, lighting, meshing, rendering, the UI.</td><td>Depends on <code>worldgen</code> for chunks and block kinds. Draws them.</td></tr>
+</table>
+
+<p>The dependency only points one way: <code>engine</code> → <code>worldgen</code>. Worldgen can't see the engine, which is why there are <em>two</em> block enums: <code>TerrainBlock</code> in worldgen (what the generator can place) and <code>BlockId</code> in the engine (what the game stores, meshes and draws). <code>engine/src/world/terrain.rs</code> translates one into the other.</p>
+
+<h3>Inside the engine</h3>
+<p>Each folder has one job, and each module's <code>//!</code> comment says what it must <em>not</em> depend on. That sentence is the layering rule; trust it.</p>
+<table>
+  <tr><th>Folder</th><th>Job</th><th>Rule of thumb</th></tr>
+  <tr><td><code>platform/</code></td><td>winit app and event loop, input, fixed-step timing, frame stats</td><td>The only place that talks to the OS window.</td></tr>
+  <tr><td><code>blocks/</code></td><td><code>BlockId</code> and everything you can ask a block: layer, light, model, texture</td><td>Pure data and small <code>match</code>es. No wgpu.</td></tr>
+  <tr><td><code>world/</code></td><td><code>World</code> (the interface), <code>ChunkStore</code>, streaming, light, flow, saving, climate, calendar</td><td>The game's <em>only</em> door into blocks. Chunks never leave this folder.</td></tr>
+  <tr><td><code>meshing/</code></td><td>Turns chunk data into vertex buffers on worker threads</td><td>Reads a <code>MeshInput</code> copy; never the live world.</td></tr>
+  <tr><td><code>render/</code></td><td>wgpu: renderer, shaders, textures, text, sky, precipitation</td><td>Sees only <em>snapshots</em> and mesh updates, never <code>World</code>.</td></tr>
+  <tr><td><code>game/</code></td><td><code>Game</code>: camera, hotbar, break/place, time, per-step simulation, F3 text</td><td>Talks to <code>World</code>; produces snapshots for the renderer.</td></tr>
+  <tr><td><code>ui/</code></td><td>Hotbar icons, selection outline</td><td>Draw-side helpers.</td></tr>
+</table>
+
+<h2 id="flow">2. How data flows</h2>
+
+<p>It helps to hold two pipelines in your head. The first makes a block exist; the second puts it on screen.</p>
+
+<h3>Worldgen: from a seed to a finished chunk</h3>
+<div class="flow lane">
+  <div class="box w"><b>1. generate_proto</b>terrain, caves, ores, cave decoration: a <code>TerrainChunk</code></div><div class="arrow">→</div>
+  <div class="box w"><b>2. features(proto)</b>each feature <em>proposes</em> blocks as <code>Placements</code>; may reach into neighbours</div><div class="arrow">→</div>
+  <div class="box w"><b>3. finish</b>applies the 3×3 neighbourhood's placements, by <code>Step</code>, if each <code>Condition</code> still holds</div>
+</div>
+<p>Step 2 is the part you'll write most often. A feature doesn't touch the chunk. It pushes <code>Placement { pos, block, condition }</code> records into a <code>Placements</code> list, tagged with a <code>Step</code>. Step 3 later applies every placement that lands in the chunk, in a fixed order, checking the condition against the chunk <em>as it is by then</em>. That two-phase design is what makes a feature near a chunk edge come out the same whichever chunk generates first.</p>
+
+<h3>Engine: from a chunk to pixels</h3>
+<div class="flow lane">
+  <div class="box e"><b>GenScheduler</b>worker threads run worldgen, read/write the on-disk cache</div><div class="arrow">→</div>
+  <div class="box e"><b>terrain.rs</b><code>TerrainBlock</code> → <code>BlockId</code>, into a <code>Chunk</code></div><div class="arrow">→</div>
+  <div class="box e"><b>ChunkStore</b>owns chunks; <code>World</code> wraps it</div><div class="arrow">→</div>
+  <div class="box e"><b>light + mesher</b>workers copy a <code>MeshInput</code>, build per-section vertices</div><div class="arrow">→</div>
+  <div class="box e"><b>renderer</b>uploads and draws sections; texture array + shaders</div>
+</div>
+<p>When you <em>edit</em> a block, <code>World::set_block</code> does the relighting and remeshing itself. Game code never touches a chunk. It asks <code>World</code>.</p>
+
+<div class="callout good">
+  <strong class="t">The compiler is your checklist</strong>
+  <p>The code is written so that adding a variant breaks the build in every place that needs a decision. <code>BlockId::render_layer</code> has no <code>_</code> arm "so adding a block means deciding this for it"; there's a test function that is never called, purely to fail compilation until you've listed the block. The workflow is: add the enum variant, run <code>cargo check</code>, and fix each error in turn. Don't hunt for places by grep; let the errors find them.</p>
+</div>
+
+<h2 id="where">3. Where does my change go?</h2>
+<table>
+  <tr><th>I want to add…</th><th>Start in</th><th>Then</th></tr>
+  <tr><td>A <strong>block</strong> that worldgen places</td><td><code>worldgen/src/fill.rs</code> (<code>TerrainBlock</code>)</td><td>Engine <code>BlockId</code>, <code>terrain.rs</code>, texture, appearance. <a href="#ex-block">Example A</a>.</td></tr>
+  <tr><td>A block only the <strong>player</strong> can place</td><td><code>engine/src/blocks/mod.rs</code></td><td>No worldgen side. Add it to the hotbar in <code>Game::new</code>.</td></tr>
+  <tr><td>A <strong>worldgen feature</strong> (boulders, plants, ore)</td><td>A new module in <code>worldgen/src/</code></td><td><code>Placements</code>, wire into <code>ChunkGenerator::features</code>. <a href="#ex-feature">Example B</a>.</td></tr>
+  <tr><td>A plant, kelp, crop or other <strong>generated model</strong></td><td><code>worldgen/gen/plants_gen.py</code></td><td>Rerun the generator. Never hand-edit <code>table.rs</code>.</td></tr>
+  <tr><td>A <strong>texture</strong></td><td><code>engine/assets/textures/</code></td><td><code>TextureId</code>, <code>texture_assets.rs</code>, credits file. Generated ones: <code>engine/gen/*.py</code>.</td></tr>
+  <tr><td>A <strong>per-tick game system</strong> (weather, counters)</td><td>A new module in <code>engine/src/game/</code></td><td>Own it in <code>Game</code>, tick it from <code>Game::update</code>. <a href="#ex-system">Example C</a>.</td></tr>
+  <tr><td>Something about <strong>how the world behaves</strong> (flow, light, saving)</td><td><code>engine/src/world/</code></td><td>Expose it through <code>World</code>, not <code>ChunkStore</code>.</td></tr>
+  <tr><td>A line on the <strong>F3 screen</strong></td><td><code>engine/src/game/debug.rs</code></td><td>Add a field to <code>DebugInfo</code>; see Example C.</td></tr>
+  <tr><td>A <strong>shader</strong> change</td><td><code>engine/src/render/shaders/*.wgsl</code></td><td>There's a test that runs every shader through naga: <code>cargo test</code> catches syntax errors.</td></tr>
+</table>
+
+<h2 id="rules">4. House rules</h2>
+<p>These come from <code>CLAUDE.md</code> and the existing code. They're cheap to follow as you go and tedious to retrofit.</p>
+<ul>
+  <li><strong>Doc comments on every public item.</strong> Functions list their arguments as <code>/// * `name`: meaning.</code> and say what they return. Module docs (<code>//!</code>) say what the module is for <em>and what it must not depend on</em>.</li>
+  <li><strong>Tests live beside the code</strong>, in the file's <code>#[cfg(test)] mod tests</code>, named as sentences: <code>set_block_in_unloaded_chunk_is_rejected</code>. New behaviour gets a test.</li>
+  <li><strong>British spelling</strong> in code and docs: <code>colour</code>, <code>grey</code>.</li>
+  <li><strong>Worldgen follows TFC exactly, bugs included</strong>, and cites the TFC class or JSON it mirrors. If you depart from TFC, say so in the doc comment where you do it.</li>
+  <li><strong>Generated files are never edited by hand.</strong> Change the Python generator and rerun it (<code>worldgen/gen/</code>, <code>engine/gen/</code>).</li>
+  <li><strong>Embed assets from the crate root:</strong> <code>include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/..."))</code>.</li>
+  <li><strong>Licences:</strong> your code is EUPL-1.2; dependencies and assets must be compatible. Put credits beside the asset files.</li>
+  <li><strong>Gradual change:</strong> everything builds and tests pass between steps. Ask before big restructures.</li>
+  <li><strong>Done means:</strong> <code>cargo test</code> and <code>cargo clippy --all-targets</code> clean in <em>both</em> crates.</li>
+  <li><strong>VRAM:</strong> the desktop GPU has 4 GB. State lives in CPU memory; only meshes go to the GPU. Think before adding anything per-vertex.</li>
+</ul>
+
+<div class="callout">
+  <strong class="t">Rust idioms you'll keep meeting here</strong>
+  <ul>
+    <li><strong>Enums as closed sets.</strong> <code>BlockId</code> is an <code>enum</code>; <code>match</code> must cover every variant, so the compiler can tell you everything a new variant affects. Coming from class hierarchies, think "a tagged union where the compiler checks every switch".</li>
+    <li><strong><code>&amp;mut</code> out-parameters.</strong> Features take <code>out: &amp;mut Placements</code> and push into it, rather than returning a <code>Vec</code> that the caller must merge. It avoids allocation and lets many features share one list. The return value is then free to report something small (did it place anything?).</li>
+    <li><strong><code>impl Trait</code> arguments.</strong> <code>ground: &amp;impl Ground</code> means "any type that implements <code>Ground</code>", resolved at compile time. Tests can pass a tiny fake; the generator passes the real thing.</li>
+    <li><strong><code>let ... else</code>.</strong> <code>let Some(x) = thing else { return 0; };</code> is the early-return idiom for <code>Option</code>s.</li>
+    <li><strong>Integer maths on negatives.</strong> <code>/</code> rounds towards zero; chunk coordinates need <code>div_euclid</code> (round down). See Example C.</li>
+  </ul>
+</div>
+
+<h2 id="ex-block">5. Example A: a new block, "Moonstone"</h2>
+<p>A pale solid block that glows faintly. Worldgen will place it (Example B); the player can also hold it. This touches both crates and the texture system, which makes it a good tour. It's a <em>simple</em> block: a plain cube with a fixed texture and no data inside the enum variant.</p>
+
+<div class="callout warn">
+  <strong class="t">Keep BlockId small</strong>
+  <p><code>BlockId</code> is a 3-byte enum, and a test pins that. A unit variant like <code>Moonstone</code> costs nothing. A variant carrying data (<code>Moonstone(u32)</code>) can break the niche optimisation that keeps the size at 3 bytes, and every chunk holds 98,304 of them. If you need state, keep each variant's payload to two bytes or less.</p>
+</div>
+
+<ol class="steps">
+<li>
+<h4>Worldgen: add the terrain block</h4>
+<p>In <code>worldgen/src/fill.rs</code>, add a variant to <code>TerrainBlock</code> with a doc comment. Then run <code>cargo check -p worldgen</code>; any exhaustive match elsewhere (for example the colour table in <code>worldgen/src/bin/surface_maps.rs</code>) will now fail and tell you.</p>
+<script type="text/x-code" data-lang="rust" data-title="worldgen/src/fill.rs  (in enum TerrainBlock)">
+    /// The frozen top of the sea (TFC's `sea_ice`: see [`crate::sea_ice`]).
+    SeaIce,
+    /// Moonstone: pale, faintly glowing stone, in rare outcrops (see [`crate::moonstone`]).
+    Moonstone,
+</script>
+<p>In <code>surface_maps.rs</code>, give it a map colour in the same style as its neighbours, e.g. <code>T::Moonstone =&gt; [210, 220, 240],</code>.</p>
+</li>
+
+<li>
+<h4>Engine: add the block</h4>
+<p>In <code>engine/src/blocks/mod.rs</code> there are four places. Put the variant beside similar blocks, and mirror that position in <code>SIMPLE</code> (a test-only list "in declaration order"):</p>
+<script type="text/x-code" data-lang="rust" data-title="engine/src/blocks/mod.rs">
+// 1. The variant, in enum BlockId:
+    /// The frozen top of the sea.
+    SeaIce,
+    /// Moonstone: a pale solid block that gives off a little light.
+    Moonstone,
+
+// 2. render_layer(): it's an opaque cube, so it joins the Solid arm.
+            Stone | Lamp | Lava | Obsidian | Sand | Gravel | Snow | Ice | SeaIce | Moonstone
+            | Soil(..) => RenderLayer::Solid,
+
+// 3. emission(): block light is 0 to 15. Lamp is 15; magma is 6.
+        match self {
+            BlockId::Lamp | BlockId::Lava | BlockId::FlowingLava(_) => 15,
+            BlockId::Moonstone => 8,
+            BlockId::Rock(_, RockForm::Magma) => 6,
+            _ => 0,
+        }
+
+// 4. In `mod tests`: the never-called checklist function, and SIMPLE.
+//    SIMPLE's length is part of its type: bump [BlockId; 49] to 50.
+            Air | Stone | Lamp | Lava | Obsidian | Sand | Gravel | Snow | Ice | SeaIce
+            | Moonstone | YellowSand | /* ...rest as before... */ => {}
+    pub const SIMPLE: [BlockId; 50] = [
+        // ...
+        BlockId::SeaIce,
+        BlockId::Moonstone,
+        // ...
+    ];
+</script>
+<p>Everything else follows from <code>render_layer</code>. <code>is_opaque</code>, <code>hides_face_of</code>, <code>casts_ao</code> and <code>dims_sky</code> are all computed from it, which is why you don't write them separately. A solid block hides its neighbours' faces, darkens corners (ambient occlusion) and stops sky light, for free.</p>
+</li>
+
+<li>
+<h4>Engine: translate it from worldgen</h4>
+<script type="text/x-code" data-lang="rust" data-title="engine/src/world/terrain.rs">
+// in block_from_terrain():
+        TerrainBlock::SeaIce => BlockId::SeaIce,
+        TerrainBlock::Moonstone => BlockId::Moonstone,
+
+// in the test every_terrain_block_maps_to_the_block_of_the_same_name, add it to `all`:
+            T::SeaIce,
+            T::Moonstone,
+</script>
+<p>That test compares the two enums' <code>Debug</code> names, so a mistyped mapping fails it.</p>
+</li>
+
+<li>
+<h4>Make a texture, and give it a layer</h4>
+<p>All block textures live in <em>one</em> GPU texture array of 16×16 layers. A <code>TextureId</code> is just a name for a layer number. Simple textures are listed in <code>TextureId::SIMPLE</code>, and <strong>the index in that array is the layer</strong>, so append at the end and nothing already shifts.</p>
+<p>First the image. Following the project's habit for textures we draw ourselves, make a small deterministic script and rerun it rather than editing the PNG:</p>
+<script type="text/x-code" data-lang="python" data-title="engine/gen/moonstone_gen.py">
+#!/usr/bin/env python3
+"""Generates engine/assets/textures/moonstone.png: pale, faintly speckled stone.
+
+Deterministic (its own xorshift generator), stdlib only. Run from anywhere:
+
+    python3 engine/gen/moonstone_gen.py
+
+The texture is ours: EUPL-1.2, like the rest of the engine.
+"""
+
+import os
+import struct
+import zlib
+
+TILE = 16
+SHADES = [(176, 188, 210), (196, 205, 222), (212, 220, 236), (228, 234, 246)]
+
+
+def next_state(s):
+    """One step of a 32-bit xorshift: the same numbers on every machine."""
+    s ^= (s << 13) & 0xFFFFFFFF
+    s ^= s >> 17
+    s ^= (s << 5) & 0xFFFFFFFF
+    return s
+
+
+def pixels():
+    state = 0x600D5EED
+    rows = []
+    for _ in range(TILE):
+        row = []
+        for _ in range(TILE):
+            state = next_state(state)
+            row.append(SHADES[state % len(SHADES)])
+        rows.append(row)
+    return rows
+
+
+def chunk(kind, data):
+    body = kind + data
+    return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
+
+
+def png(rows):
+    raw = b"".join(
+        b"\x00" + bytes(c for r, g, b in row for c in (r, g, b, 255)) for row in rows
+    )
+    header = struct.pack(">IIBBBBB", TILE, TILE, 8, 6, 0, 0, 0)  # 8-bit RGBA
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", header)
+        + chunk(b"IDAT", zlib.compress(raw, 9))
+        + chunk(b"IEND", b"")
+    )
+
+
+if __name__ == "__main__":
+    here = os.path.dirname(os.path.abspath(__file__))
+    out = os.path.join(here, "..", "assets", "textures", "moonstone.png")
+    with open(out, "wb") as f:
+        f.write(png(pixels()))
+</script>
+<p>Then register it. Three edits, in two files:</p>
+<script type="text/x-code" data-lang="rust" data-title="engine/src/render/texture.rs">
+// The count of simple textures: 45 -> 46.
+const SIMPLE_COUNT: u32 = 46;
+
+// In enum TextureId:
+    /// Our own moonstone.png (engine/gen/moonstone_gen.py).
+    Moonstone,
+
+// At the END of TextureId::SIMPLE (the array's length is SIMPLE_COUNT):
+        TextureId::Obsidian,
+        TextureId::Moonstone,
+
+// In the layer lookup, the next free number:
+            Obsidian => 44,
+            Moonstone => 45,
+</script>
+<script type="text/x-code" data-lang="rust" data-title="engine/src/render/texture_assets.rs">
+// Bytes embedded in the binary, from the crate root:
+        TextureId::Moonstone => include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/textures/moonstone.png"
+        )),
+
+// And in the exhaustive match further down (the one listing `| TextureId::Obsidian`),
+// add `| TextureId::Moonstone` so the compiler is satisfied.
+</script>
+<p>Add a line for <code>moonstone.png</code> to <code>engine/assets/textures/CREDITS.md</code> under "Ours (EUPL-1.2)", naming the generator. The tests <code>texture_ids_match_their_layer_numbers</code> and <code>simple_lists_every_simple_texture</code> will fail loudly if the three lists disagree.</p>
+</li>
+
+<li>
+<h4>Say which texture each face uses</h4>
+<p>In <code>engine/src/blocks/appearance.rs</code>, the function that returns a <code>FaceLook</code> per block and face:</p>
+<script type="text/x-code" data-lang="rust" data-title="engine/src/blocks/appearance.rs">
+        BlockId::SeaIce => FaceLook::plain(TextureId::SeaIce),
+        BlockId::Moonstone => FaceLook::plain(TextureId::Moonstone),
+</script>
+<p>Same texture on every face, so it ignores which <code>face</code> is asked. A block with a different top, like the hydrothermal vent just above, matches on <code>face</code> (<code>Face::PosY =&gt; ...</code>).</p>
+</li>
+
+<li>
+<h4>Try it in the game</h4>
+<p>The quickest way to see it is the hotbar, in <code>Game::new</code> in <code>engine/src/game/mod.rs</code>: swap one of the nine <code>Some(BlockId::…)</code> entries for <code>Some(BlockId::Moonstone)</code>, run, place it at night, and check it lights its surroundings. Revert after.</p>
+</li>
+
+<li>
+<h4>Test, lint, done</h4>
+<p>Run <code>cargo test</code> and <code>cargo clippy --all-targets</code> in both crates. Because the block only exists in <code>SIMPLE</code> and the checklist function, the existing tests that loop over <code>BlockId::all()</code> (rendering, lighting, saving of every block) now cover it without you writing one. If you gave Moonstone behaviour of its own, such as the emission level, add a sentence-named test next to <code>emission</code>:</p>
+<script type="text/x-code" data-lang="rust" data-title="engine/src/blocks/mod.rs  (in mod tests)">
+    #[test]
+    fn moonstone_is_an_opaque_cube_that_glows_dimmer_than_a_lamp() {
+        assert!(BlockId::Moonstone.is_opaque());
+        assert!(BlockId::Moonstone.emission() > 0);
+        assert!(BlockId::Moonstone.emission() < BlockId::Lamp.emission());
+    }
+</script>
+</li>
+</ol>
+
+<div class="callout warn">
+  <strong class="t">Saves and names</strong>
+  <p>Changed blocks are saved <em>by their serde name</em> in a palette per file. Adding or reordering variants is safe; <strong>renaming</strong> one breaks existing saves. Pick the name carefully the first time.</p>
+</div>
+
+<h2 id="ex-feature">6. Example B: a worldgen feature, "Moonstone outcrops"</h2>
+<p>Now make worldgen place the block: about one chunk in twelve gets a single block of moonstone lying on the ground. It's deliberately tiny, so you see the whole shape of a feature without TFC's complexity.</p>
+
+<p>Every feature has the same anatomy:</p>
+<ol>
+  <li>A <strong>pure function</strong> in its own module that takes <code>&amp;mut Placements</code>, the chunk position, and a random number generator, and pushes <code>Placement</code>s.</li>
+  <li>A <strong>Step</strong> (when it runs relative to other features) and a <strong>Condition</strong> (what must be true when it's applied).</li>
+  <li>Its <strong>own RNG</strong>, derived from the world seed, the feature's name and the chunk.</li>
+  <li>One call in <code>ChunkGenerator::features</code>.</li>
+  <li>Tests that run the feature and then <code>apply</code> its placements to a hand-built chunk.</li>
+</ol>
+
+<h3>The module</h3>
+<script type="text/x-code" data-lang="rust" data-title="worldgen/src/moonstone.rs   (new file)">
+//! Moonstone outcrops: now and then a single block of moonstone lies on the ground.
+//!
+//! Not from TFC: this is ours, so it has no TFC class to cite. Must not depend on the
+//! engine: it only makes [`Placements`], which the generator applies.
+
+use crate::{
+    features::{Condition, Placement, Placements, Step},
+    fill::TerrainBlock,
+    rng::Rng,
+};
+
+/// One chunk in this many has an outcrop.
+const RARITY: u32 = 12;
+
+/// Maybe puts one block of moonstone on the ground of a chunk, as a
+/// [`Step::TopLayer`] placement with [`Condition::OnSurface`].
+///
+/// * `out`: Where the placement goes.
+/// * `chunk_x`, `chunk_z`: The chunk, in chunks.
+/// * `rng`: The feature's own random numbers
+///   ([`feature_rng`](crate::placement::feature_rng)`(seed, "moonstone", ..)`).
+///
+/// Returns whether it made a placement.
+pub fn place_moonstone(
+    out: &mut Placements,
+    chunk_x: i32,
+    chunk_z: i32,
+    rng: &mut Rng,
+) -> bool {
+    if !rng.one_in(RARITY) {
+        return false;
+    }
+    // World coordinates: this chunk's corner, plus a spot inside it.
+    let x = 16 * chunk_x + rng.below(16) as i32;
+    let z = 16 * chunk_z + rng.below(16) as i32;
+    out.push(
+        Step::TopLayer,
+        Placement {
+            // `OnSurface` ignores y: it finds the column's top itself when applied.
+            pos: [x, 0, z],
+            block: TerrainBlock::Moonstone,
+            condition: Condition::OnSurface,
+        },
+    );
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        features::apply,
+        fill::{MIN_Y, TerrainChunk},
+    };
+
+    /// Stone from y 40 to 63 everywhere, with the surface at 63.
+    fn flat() -> TerrainChunk {
+        let mut chunk = TerrainChunk::new();
+        for z in 0..16 {
+            for x in 0..16 {
+                for y in 40..64 {
+                    chunk.set(x, (y - MIN_Y) as usize, z, TerrainBlock::Stone);
+                }
+                chunk.set_height(x, z, 63);
+            }
+        }
+        chunk
+    }
+
+    #[test]
+    fn about_one_chunk_in_twelve_has_an_outcrop() {
+        let found = (0..2400)
+            .filter(|&seed| {
+                place_moonstone(&mut Placements::new(0, 0), 0, 0, &mut Rng::new(seed))
+            })
+            .count();
+        // 200 expected; the bounds leave room for chance.
+        assert!((130..270).contains(&found), "{found}");
+    }
+
+    #[test]
+    fn an_outcrop_lies_on_top_of_the_ground_in_its_own_chunk() {
+        let mut placements = Placements::new(2, -1);
+        let mut seed = 0;
+        while !place_moonstone(&mut placements, 2, -1, &mut Rng::new(seed)) {
+            seed += 1; // the first seed that rolls an outcrop
+        }
+        let mut chunk = flat();
+        assert_eq!(apply(&mut chunk, 2, -1, &[&placements]), 1);
+        let on_top = (0..16)
+            .flat_map(|z| (0..16).map(move |x| (x, z)))
+            .filter(|&(x, z)| chunk.get(x, (64 - MIN_Y) as usize, z) == TerrainBlock::Moonstone)
+            .count();
+        assert_eq!(on_top, 1, "one block, just above the stone at y 63");
+    }
+}
+</script>
+
+<h3>Wiring it in</h3>
+<script type="text/x-code" data-lang="rust" data-title="worldgen/src/lib.rs">
+pub mod moonstone;   // keep the list alphabetical
+</script>
+<script type="text/x-code" data-lang="rust" data-title="worldgen/src/fill.rs  (end of ChunkGenerator::features)">
+use crate::{moonstone::place_moonstone, placement::feature_rng};   // with the other imports
+
+        place_loose_rocks(&mut placements, proto, chunk_x, chunk_z, &climate, &mut rng);
+        place_moonstone(
+            &mut placements,
+            chunk_x,
+            chunk_z,
+            &mut feature_rng(self.seed, "moonstone", chunk_x, chunk_z),
+        );
+        placements
+</script>
+<p>Also add a clause to the long doc comment above <code>features</code>, which lists every feature in order. It's the project's index of what generates.</p>
+
+<h3>Why it's built this way</h3>
+<ul>
+  <li><strong>Its own RNG.</strong> The generator threads one <code>rng</code> through many features, so adding a feature that <em>draws</em> from it would shift every later feature's numbers and quietly rearrange the world. <code>feature_rng</code> hashes the feature's name into the seed, so the new feature can't disturb the others. Use it for anything new.</li>
+  <li><strong>Placements, not writes.</strong> The feature never sees the finished chunk. It states intent, and <code>apply</code> checks the condition against the real blocks later. So there's no ordering bug between chunks, and a feature can aim past its own chunk's edge safely: each chunk applies only the placements that land inside it.</li>
+  <li><strong>Local coordinates are world coordinates here.</strong> Placement positions are world x/z and <em>TFC y</em> (engine y minus 64). When a test indexes the chunk it converts with <code>y - MIN_Y</code>.</li>
+  <li><strong>Pick a <code>Step</code> by when TFC would.</strong> <code>TopLayer</code> is last (loose rocks live there). Anything that must sit under a tree goes earlier; see <code>Step</code>'s doc comments.</li>
+  <li><strong>Need to read the ground past your chunk?</strong> Take a <code>ground: &amp;impl Ground</code> argument like <code>place_powder_snow</code> does (<code>height</code>, <code>solid</code>, <code>fluid</code>, <code>world_surface</code>). It answers from the real proto for your own chunk and from the noise for neighbours.</li>
+  <li><strong>Need a different kind of check?</strong> Add a <code>Condition</code> variant and its arm in <code>features.rs</code>'s apply function. Existing ones (<code>OnSurface</code>, <code>OnSurfaceSoil</code>, <code>Replaceable</code>, <code>PlantOnSoil</code>…) already cover most things.</li>
+</ul>
+
+<div class="callout warn">
+  <strong class="t">What this does to existing worlds</strong>
+  <p>Any edit under <code>worldgen/src</code> (a comment even) changes the fingerprint, so the on-disk chunk cache is thrown away and rebuilt on the next run. That's expected, not a bug. Your saved <em>edits</em> stay, but they're stored as changes on top of generated terrain, so a change that moves the land (not an additive feature like this one) will leave old edits floating in the wrong place.</p>
+</div>
+
+<div class="callout">
+  <strong class="t">Following TFC</strong>
+  <p>For a real feature, the process is different in one respect: find TFC's own class or JSON (the fetch script keeps them under <code>~/projects/rust/refs/tfc</code>), port its random-number draws in the same order, and cite it in the doc comment, as <code>loose_rocks.rs</code> and <code>soil_discs.rs</code> do. Read two or three existing features first: <code>loose_rocks.rs</code> is the simplest; <code>soil_discs.rs</code> adds climate and a 3D blob; <code>boulders.rs</code> adds the <code>Ground</code> trait.</p>
+</div>
+
+<h2 id="ex-system">7. Example C: a game system, "chunk visits"</h2>
+<p>A small per-step system that counts how many different chunks the camera has been in, and shows it on F3. It's debug-only and a deliberately boring system, so the <em>structure</em> is the lesson. <code>game/weather.rs</code> is the same shape, only bigger.</p>
+
+<p>The pattern:</p>
+<div class="flow">
+  <div class="box"><b>Own the state</b>in a plain struct in its own file; no wgpu, no <code>World</code> if it can be avoided</div><div class="arrow">→</div>
+  <div class="box"><b>Small methods</b><code>record</code>, <code>count</code>: pure functions of their inputs</div><div class="arrow">→</div>
+  <div class="box"><b>Game owns it</b>a field in <code>Game</code>, built in <code>Game::new</code>, ticked in <code>Game::update</code></div><div class="arrow">→</div>
+  <div class="box"><b>Publish plain data</b>a field in <code>DebugInfo</code>; <code>debug.rs</code> formats it</div>
+</div>
+
+<h3>The module</h3>
+<script type="text/x-code" data-lang="rust" data-title="engine/src/game/visits.rs   (new file)">
+//! Counts how many different chunks the camera has been in, for the F3 screen.
+//!
+//! Pure bookkeeping: no world, no wgpu. Must not depend on the renderer. Not saved: the
+//! count starts again each run.
+
+use std::collections::HashSet;
+
+use crate::world::chunk::CHUNK_X;
+
+/// The chunks the camera has been in.
+#[derive(Default)]
+pub struct Visits {
+    /// Each chunk's `[x, z]`, in chunks.
+    seen: HashSet<[i32; 2]>,
+}
+
+impl Visits {
+    /// A count with nowhere visited yet.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Notes where the camera is.
+    ///
+    /// * `eye`: The camera's position, in world blocks.
+    ///
+    /// Returns whether it's a chunk the camera hasn't been in before.
+    pub fn record(&mut self, eye: [f32; 3]) -> bool {
+        let size = CHUNK_X as i32;
+        // `div_euclid` rounds down, so block -1 is in chunk -1. Plain `/` rounds towards
+        // zero and would put blocks -15 to 15 all in chunk 0.
+        let chunk = [
+            (eye[0].floor() as i32).div_euclid(size),
+            (eye[2].floor() as i32).div_euclid(size),
+        ];
+        self.seen.insert(chunk)
+    }
+
+    /// How many different chunks have been visited.
+    pub fn count(&self) -> usize {
+        self.seen.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn moving_inside_one_chunk_counts_it_once() {
+        let mut visits = Visits::new();
+        assert!(visits.record([1.0, 100.0, 1.0]));
+        assert!(!visits.record([15.9, 120.0, 0.0]), "same chunk, any height");
+        assert_eq!(visits.count(), 1);
+    }
+
+    #[test]
+    fn negative_coordinates_are_in_the_chunk_below_zero_not_in_chunk_zero() {
+        let mut visits = Visits::new();
+        visits.record([0.5, 0.0, 0.5]);
+        visits.record([-0.5, 0.0, 0.5]);
+        assert_eq!(visits.count(), 2);
+    }
+}
+</script>
+
+<p>Note the two tests: one for the ordinary case, one for the edge that is easy to get wrong. Named as sentences, they read as the system's specification.</p>
+
+<h3>Wiring it into the game</h3>
+<script type="text/x-code" data-lang="rust" data-title="engine/src/game/mod.rs">
+pub mod visits;                       // with the other `pub mod` lines at the top
+use crate::game::visits::Visits;      // in the `use crate::{...}` block
+
+// struct Game: a field, with a doc comment like the others.
+    /// The chunks the camera has been in.
+    visits: Visits,
+
+// Game::new: in the `Self { ... }` literal.
+            visits: Visits::new(),
+
+// Game::update: after the camera has moved this step (after the `position[1] += ...` line).
+        self.visits.record(self.camera.position.into());
+
+// Game::debug_info: in the DebugInfo literal.
+            chunks_visited: self.visits.count(),
+</script>
+
+<h3>Showing it on F3</h3>
+<script type="text/x-code" data-lang="rust" data-title="engine/src/game/debug.rs">
+// struct DebugInfo:
+    /// How many different chunks the camera has been in.
+    pub chunks_visited: usize,
+
+// lines(): a new line, next to "Chunk:".
+        format!("Chunk: {} {}  in chunk: {} {} {}", /* as before */),
+        format!("Visited: {} chunks", info.chunks_visited),
+
+// mod tests, in the info() helper that builds a DebugInfo: add `chunks_visited: 0,`
+// to the literal, and a test:
+    #[test]
+    fn the_visited_line_shows_how_many_chunks_have_been_entered() {
+        let info = DebugInfo { chunks_visited: 7, ..info() };
+        assert_eq!(line(&lines(&info), "Visited"), "Visited: 7 chunks");
+    }
+</script>
+<p>(The last test assumes the <code>line(lines, prefix)</code> helper in the existing tests returns the whole matching line; check how the neighbouring tests use it and copy them.)</p>
+
+<h3>Why <code>DebugInfo</code> exists</h3>
+<p><code>debug.rs</code> never sees <code>Game</code>. The game gathers plain numbers into a <code>DebugInfo</code> once a frame, and <code>lines</code> turns that into strings. That's why <code>debug.rs</code> can be tested with no window, no GPU and no world, and why the renderer receives only finished strings. The same idea is used for the frame: the renderer gets a <code>FrameSnapshot</code>, never the <code>Game</code>. When you add a system whose result must be drawn, <strong>publish a small snapshot struct</strong>; don't let <code>render/</code> reach back into <code>game/</code> or <code>world/</code>.</p>
+
+<h3>When the system needs the world</h3>
+<p><code>LocalWeather::tick</code> shows the next step up: it takes <code>&amp;World</code> as an argument rather than storing it, calls <code>world.climate_at</code> and <code>world.rain_lands_at</code>, and returns quietly if the chunk isn't loaded yet (<code>let Some(climate) = ... else { return; }</code>). It's ticked from <code>Game::update</code> at the game's 20 ticks a second (<code>self.steps.is_multiple_of(...)</code>), not every frame. Three rules fall out of it:</p>
+<ul>
+  <li><strong>Only call <code>World</code>'s public methods.</strong> If one you need doesn't exist, add it to <code>World</code>; don't reach for chunks.</li>
+  <li><strong>Handle "not loaded".</strong> Most world queries return <code>Option</code>, because the camera can outrun streaming.</li>
+  <li><strong>Choose the tick rate on purpose.</strong> Per frame varies with fps; the fixed game step is steady; the 20 Hz tick suits slow things. Fluids and weather use the latter.</li>
+</ul>
+<p>Its tests build a tiny world (<code>World::with_chunks([([0, 0, 0], chunk)])</code>) by hand rather than generating one. Do the same: tests that call worldgen take seconds.</p>
+
+<h2 id="check">8. Checklists and traps</h2>
+
+<h3>Before you call it done</h3>
+<ul>
+  <li><code>cargo check</code> clean in <code>worldgen/</code> and <code>engine/</code> (and no new warnings).</li>
+  <li><code>cargo test</code> in both. (Worldgen tests that generate real chunks are slow; <code>--release</code> helps.)</li>
+  <li><code>cargo clippy --all-targets</code> in both.</li>
+  <li>Doc comments on every new public item, with <code>* `arg`:</code> lines and a "Returns" sentence.</li>
+  <li>A test, named as a sentence, for each new behaviour.</li>
+  <li>Generated files regenerated by their script, not edited.</li>
+  <li>Credits added beside any new asset.</li>
+  <li><code>CLAUDE.md</code>'s <em>Status</em> section updated (what landed, one seed and coordinates where you can see it), and its <em>Layout</em> list if you added a module.</li>
+  <li>Run the game and look at it. Tests don't tell you it looks right.</li>
+</ul>
+
+<h3>Traps that have bitten before</h3>
+<table>
+  <tr><th>Trap</th><th>What to remember</th></tr>
+  <tr><td>Two block enums</td><td>Adding a block usually means <em>both</em> <code>TerrainBlock</code> and <code>BlockId</code>, plus <code>terrain.rs</code>. A game-only block needs just <code>BlockId</code>.</td></tr>
+  <tr><td>Texture layer order</td><td><code>TextureId::SIMPLE</code>'s index is the GPU layer. Append; don't insert. Update <code>SIMPLE_COUNT</code>, the array length and the layer lookup together.</td></tr>
+  <tr><td>Block size</td><td><code>BlockId</code> is 3 bytes; a test pins it. Keep payloads to two bytes or less.</td></tr>
+  <tr><td>Renaming a block</td><td>Saves store blocks by name. Rename = broken saves.</td></tr>
+  <tr><td>Shared RNG</td><td>A feature drawing from the generator's shared <code>rng</code> shifts everything after it. Give new features <code>feature_rng</code>.</td></tr>
+  <tr><td>Features see little</td><td><code>features(proto)</code> sees its own chunk's proto and, past the edge, only terrain <em>shape</em> via <code>Ground</code>. No neighbours' plants or trees.</td></tr>
+  <tr><td>y conventions</td><td>Worldgen uses TFC y (−64 to 319). The engine uses 0 to 383: <code>engine_y = tfc_y + 64</code>. Sea level is TFC 63 = engine 127.</td></tr>
+  <tr><td>Cache fingerprint</td><td>Any edit under <code>worldgen/src</code>, <code>assets</code>, <code>Cargo.lock</code> or the engine's <code>terrain.rs</code> starts a fresh chunk cache. If something else will affect generated chunks, add it to <code>cache::fingerprint</code>.</td></tr>
+  <tr><td><code>time_if_slow!</code></td><td>In <code>engine/src/lib.rs</code> the macro must stay <em>above</em> the <code>mod</code> lines: <code>macro_rules!</code> is only visible below its definition.</td></tr>
+  <tr><td>Per-block data</td><td>Waterlogging lives in a sparse per-chunk overlay, not in every cell. Don't add a dense per-cell array: it's tens of megabytes at full load.</td></tr>
+  <tr><td>Mesh reads</td><td>A section's mesh may read one cell past its edge and no more. There's a test (<code>a_section_needs_only_its_own_layers_and_one_either_side</code>) guarding it.</td></tr>
+  <tr><td>Glob imports</td><td>Associated constants (<code>TerrainBlock::GRASS</code>) aren't brought in by <code>use X::*</code>. Write them out.</td></tr>
+  <tr><td>Never edited by hand</td><td><code>worldgen/src/trees/table.rs</code>, <code>plants/table.rs</code>, <code>engine/src/blocks/plants/table.rs</code>, and the water, lava, obsidian and tree-root textures.</td></tr>
+</table>
+
+<h3>Where to look for a model to copy</h3>
+<table>
+  <tr><th>If yours is like…</th><th>Read</th></tr>
+  <tr><td>One block scattered on the ground</td><td><code>worldgen/src/loose_rocks.rs</code></td></tr>
+  <tr><td>A blob that changes existing blocks</td><td><code>place_powder_snow</code> in <code>worldgen/src/soil_discs.rs</code></td></tr>
+  <tr><td>A feature that must read neighbouring ground</td><td><code>worldgen/src/boulders.rs</code>, <code>features::Ground</code></td></tr>
+  <tr><td>A multi-block structure grown by rules</td><td><code>worldgen/src/giant_kelp.rs</code>, <code>coral.rs</code></td></tr>
+  <tr><td>A simple solid block</td><td>Follow <code>SeaIce</code> through the code: <code>grep -rn SeaIce</code></td></tr>
+  <tr><td>A block with a different top and sides</td><td><code>HydrothermalVent</code> in <code>appearance.rs</code></td></tr>
+  <tr><td>A block with data in it</td><td><code>BlockId::Kaolin(Kaolin)</code>, <code>BlockId::Soil(SoilBlock, Soil)</code></td></tr>
+  <tr><td>A game system with a snapshot for the renderer</td><td><code>game/weather.rs</code> → <code>WeatherSnapshot</code> → <code>render/precipitation.rs</code></td></tr>
+</table>
+
+<h2 id="questions">9. Questions to work through</h2>
+<p>You learn by reading code and then answering questions about it, so here are some. Each is answerable from the files named. Try them before you reach for the answers underneath.</p>
+
+<ol class="qs">
+  <li><strong>Placements.</strong> <code>place_moonstone</code> takes <code>out: &amp;mut Placements</code> and returns a <code>bool</code>. What would change for callers if it returned <code>Vec&lt;Placement&gt;</code> instead? What does the <code>bool</code> let <code>features()</code> do that a <code>Vec</code> wouldn't? (Look at how <code>place_soil_disc</code>'s result is used for the clay indicators.)</li>
+  <li><strong>RNG.</strong> Why does the example call <code>feature_rng(self.seed, "moonstone", ..)</code> rather than passing the shared <code>&amp;mut rng</code>? Describe what would happen to a seed-42 world's boulders and plants if the moonstone feature <em>did</em> use the shared one.</li>
+  <li><strong>The y of a placement.</strong> The moonstone placement has <code>pos: [x, 0, z]</code>. Find where <code>Condition::OnSurface</code> is evaluated in <code>features.rs</code>. What does it do with y, and which other <code>Condition</code>s ignore y?</li>
+  <li><strong>Apply order.</strong> Two features in neighbouring chunks both place a block into the same cell. Read <code>apply</code>: which wins, and why is that independent of which chunk finished generating first?</li>
+  <li><strong>The unused function.</strong> <code>simple_must_list_every_block</code> in <code>blocks/mod.rs</code> is never called, and has <code>#[allow(dead_code)]</code>. What does it do for you? What would you lose by deleting it?</li>
+  <li><strong>The 3-byte rule.</strong> Why might <code>Moonstone(u32)</code> make <code>BlockId</code> bigger when <code>Moonstone</code> doesn't? (Hint: how does Rust store an enum's tag, and what's a "niche"?) Which test catches it?</li>
+  <li><strong>Appending textures.</strong> What would break, and where, if you inserted <code>Moonstone</code> at index 10 of <code>TextureId::SIMPLE</code> and changed nothing else? Which tests would you expect to fail first?</li>
+  <li><strong>Derived properties.</strong> Why is there no separate <code>is_opaque</code> arm for <code>Moonstone</code>? Trace which methods of <code>BlockId</code> depend on <code>render_layer()</code>.</li>
+  <li><strong><code>div_euclid</code>.</strong> Evaluate <code>-1 / 16</code> and <code>(-1_i32).div_euclid(16)</code> by hand. Where else in the engine does a world coordinate get split into chunk and local parts (hint: <code>split_world_pos</code>)? Why not reuse that in <code>Visits</code>?</li>
+  <li><strong>Layering.</strong> <code>debug.rs</code> takes a <code>DebugInfo</code> instead of <code>&amp;Game</code>. List two things this makes easier. Which module's header says it must not depend on the renderer, and does <code>weather.rs</code> keep that promise?</li>
+  <li><strong>Tick rates.</strong> <code>Game::update</code> ticks weather and fluids every <code>STEPS_PER_SECOND / TICKS_PER_SECOND</code> steps. What would go wrong if weather were updated every frame instead? What if <code>T</code> (fast-forward) also sped up fluids?</li>
+  <li><strong>Where would it go?</strong> For each, name the crate and folder: (a) a "temperature at this block right now" calculation; (b) a new kind of tree; (c) a sound that plays when you break a block; (d) a bigger hotbar. Justify each by the "must not depend on" rule of the module you chose.</li>
+</ol>
+
+<details>
+<summary>Answers (open after trying)</summary>
+<ol class="qs">
+  <li>Returning a <code>Vec</code> forces every caller to merge it into the one list and allocates per call. The <code>bool</code> says "this feature fired", which <code>features()</code> uses to run dependent features (clay indicators only if a disc turned something to clay) without inspecting the list.</li>
+  <li>The shared rng is a sequence; each draw advances it. A new feature drawing from it shifts every later feature's numbers, so boulders, trees and plants would move to different places everywhere downstream. <code>feature_rng</code> gives it an independent stream.</li>
+  <li><code>OnSurface</code> ignores y and puts the block just above the column's height if that cell is air and the surface is solid ground (not under water). The other <code>OnSurface…</code> variants do the same; <code>Always</code>, <code>Replaceable</code> and <code>OnSoil</code> use y.</li>
+  <li><code>apply</code> orders by step, then origin chunk (x then z), then list order, regardless of generation order. The later placement in that fixed order wins, or is skipped if its condition no longer holds, so every run agrees.</li>
+  <li>It's a compile-time checklist: its <code>match</code> has no wildcard, so a new variant fails the build until you've looked at that file. Deleting it keeps everything compiling but removes the prompt to update <code>SIMPLE</code> and the other tests.</li>
+  <li>The compiler stores the tag in unused bit patterns ("niches") of the payload when it can. A big payload leaves less spare room and the tag may need extra bytes. A test pins <code>size_of::&lt;BlockId&gt;() == 3</code>.</li>
+  <li>Every later texture's layer number shifts by one, but the layer lookup is a hand-written <code>match</code> that still returns the old numbers, so blocks would show the wrong textures (and <code>texture_ids_match_their_layer_numbers</code> fails first).</li>
+  <li>Because <code>is_opaque</code>, <code>hides_face_of</code>, <code>casts_ao</code> and <code>dims_sky</code> are computed from <code>render_layer()</code>. Setting the layer once sets all of them.</li>
+  <li><code>-1 / 16</code> is <code>0</code> (towards zero); <code>div_euclid</code> gives <code>-1</code>. <code>split_world_pos</code> is the world's own splitter, returning chunk and local position together; <code>Visits</code> needs only the chunk and takes <code>f32</code> positions, so a two-line local version is simpler. Reusing it is fine too, if you'd rather keep one definition of "which chunk".</li>
+  <li>It can be tested with plain values (no window, GPU or world), and the renderer only ever sees finished strings. <code>debug.rs</code>'s header says so; <code>weather.rs</code> keeps the promise by producing a <code>WeatherSnapshot</code> and importing nothing from <code>render</code>.</li>
+  <li>Rain would speed up and slow down with the frame rate, and cost time every frame for something that changes slowly. If fast-forward also hurried fluids, water would rush at 60× while you skip time: the code deliberately counts steps for them.</li>
+  <li>(a) <code>engine/src/world/climate.rs</code>, pure maths exposed via <code>World</code>. (b) <code>worldgen/gen/trees_gen.py</code> then <code>worldgen/src/trees/</code>, because trees come from TFC's data. (c) Not built yet; it would be <code>game/</code> (reacting to a break) feeding a new audio module in <code>platform/</code> or its own folder, never <code>world/</code>. (d) <code>game/</code>: hotbar slots are <code>Game</code> state (and the UI in <code>ui/</code>).</li>
+</ol>
+</details>
+
+<footer>
+  Written for the voxel project (EUPL-1.2) from the code and <code>CLAUDE.md</code> as of December 2026. The three examples are not in the repository. When the codebase and this page disagree, the codebase wins: fix the page.
+</footer>
+</main>
+</div>
+
+<script>
+(function () {
+  // Render every <script type="text/x-code"> as a captioned code block with a copy button.
+  document.querySelectorAll('script[type="text/x-code"]').forEach(function (s) {
+    var text = s.textContent.replace(/^\n/, '').replace(/\s+$/, '') + '\n';
+    var box = document.createElement('div'); box.className = 'codeblock';
+    var cap = document.createElement('div'); cap.className = 'cap';
+    var title = document.createElement('span'); title.textContent = s.dataset.title || s.dataset.lang;
+    var btn = document.createElement('button'); btn.type = 'button'; btn.textContent = 'Copy';
+    btn.addEventListener('click', function () {
+      try {
+        navigator.clipboard.writeText(text).then(function () {
+          btn.textContent = 'Copied'; setTimeout(function () { btn.textContent = 'Copy'; }, 1200);
+        }, function () { btn.textContent = 'Select and copy'; });
+      } catch (e) { btn.textContent = 'Select and copy'; }
+    });
+    cap.appendChild(title); cap.appendChild(btn);
+    var pre = document.createElement('pre'); var code = document.createElement('code');
+    code.className = 'language-' + (s.dataset.lang || 'rust'); code.textContent = text;
+    pre.appendChild(code); box.appendChild(cap); box.appendChild(pre);
+    s.replaceWith(box);
+  });
+
+  // Contents list from the h2 and h3 headings.
+  var toc = document.getElementById('toc');
+  var brand = document.createElement('div'); brand.className = 'brand';
+  brand.innerHTML = 'voxel<small>adding things: a guide</small>'; toc.appendChild(brand);
+  var links = [];
+  document.querySelectorAll('main h2').forEach(function (h) {
+    var a = document.createElement('a'); a.href = '#' + h.id; a.textContent = h.textContent;
+    toc.appendChild(a); links.push([h, a]);
+  });
+  var on = null;
+  var io = new IntersectionObserver(function (entries) {
+    entries.forEach(function (e) {
+      if (!e.isIntersecting) return;
+      if (on) on.classList.remove('on');
+      on = links.filter(function (p) { return p[0] === e.target; })[0][1]; on.classList.add('on');
+    });
+  }, { rootMargin: '0px 0px -75% 0px' });
+  links.forEach(function (p) { io.observe(p[0]); });
+
+  // Syntax highlighting, if the library loaded (the page reads fine without it).
+  var hl = document.createElement('script');
+  hl.src = 'https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js';
+  hl.onload = function () {
+    var py = document.createElement('script');
+    py.src = 'https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/languages/rust.min.js';
+    py.onload = function () { document.querySelectorAll('pre code').forEach(function (c) { window.hljs.highlightElement(c); }); };
+    document.head.appendChild(py);
+  };
+  document.head.appendChild(hl);
+})();
+</script>
+</body>
+</html>

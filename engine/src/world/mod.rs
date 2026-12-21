@@ -1,1531 +1,1792 @@
-//! Game-side world storage: owns the chunks and their light, and tracks which need
-//! re-meshing and relighting. Knows nothing about wgpu or the renderer.
+//! The world, as game code sees it: blocks by world position, edits, and questions about
+//! what's where. Behind it, and never seen by game code, sit the chunks: storage
+//! ([`store`]), generation, lighting and meshing on worker threads, and streaming
+//! chunks in and out around a focus point. Game code calls [`World::update`] once a frame
+//! and otherwise only uses the methods below.
+//!
+//! Positions are world block positions, `[x, y, z]`, with y from 0 (TFC's y -64, the
+//! bottom of the world) to 383. Chunks never appear in this interface.
 
+pub mod cache;
+pub mod calendar;
 pub mod chunk;
+pub mod climate;
+pub mod daylight;
+pub mod flow;
 pub mod generation;
 pub mod light;
 pub mod light_scheduler;
 pub mod raycast;
-pub mod calendar;
-pub mod daylight;
+pub mod residency;
+pub mod save;
 pub mod snapshot;
+pub mod store;
+pub mod terrain;
+pub mod visibility;
 
 use std::{
     collections::{HashMap, HashSet},
+    path::PathBuf,
     sync::Arc,
 };
 
-#[cfg(test)]
-use crate::world::light::{DIRS, spread};
-use crate::{
-    world::chunk::{BlockId, CHUNK_X, CHUNK_Y, CHUNK_Z, Chunk, ChunkPos},
-    world::light::{Channel, ChunkLight, LightGrid, MAX_LIGHT, chunks_affected_by, relight_cell},
-    world::light_scheduler::{ChunkSnapshot, LightJob, LightResult, neighbour_index},
-    meshing::mesh_input::MeshInput,
+use worldgen::{
+    fill::ChunkGenerator, fluid::Fluid, surface::ColumnClimate, trees::forest::ForestType,
 };
-use worldgen::fill::{ChunkGenerator, TerrainBlock, TerrainChunk};
 
-/// Every loaded chunk, with its light, and the bookkeeping that says which chunks
-/// need work.
-///
-/// The bookkeeping is the point of this type. Chunks are *dirty* when their mesh is
-/// out of date, and *unlit* when they're waiting for their first relight. The game
-/// reads those sets to decide what to mesh and light next, and the world keeps them
-/// right as chunks are inserted, removed and edited.
+use crate::{
+    blocks::BlockId,
+    meshing::{MeshJob, MeshScheduler},
+    world::cache::ChunkCache,
+    world::chunk::{CHUNK_X, CHUNK_Y, CHUNK_Z, Chunk, ChunkChanges, ChunkPos},
+    world::flow::{Cell, FlowQueue},
+    world::generation::GenScheduler,
+    world::light::LightGrid,
+    world::light_scheduler::LightScheduler,
+    world::raycast::RayHit,
+    world::residency::Residency,
+    world::save::Saves,
+    world::snapshot::MeshUpdate,
+    world::store::{ChunkStore, ChunkVisibility},
+    world::visibility::{SECTION_HEIGHT, SECTIONS, SectionPos, visible_sections},
+};
+
+pub use store::split_world_pos;
+pub(crate) use terrain::chunk_from_terrain;
+pub use terrain::generate_chunk;
+
+/// Chunks are kept loaded this many chunks out from the focus, on x and z.
+pub const LOAD_RADIUS: i32 = 16;
+/// Chunks are only unloaded beyond this many chunks. It's one more than
+/// `LOAD_RADIUS`, so walking back and forth over a boundary doesn't unload and
+/// reload the same chunks every few steps.
+const UNLOAD_RADIUS: i32 = LOAD_RADIUS + 1;
+
+/// Mesh jobs running on worker threads at once.
+const MAX_IN_FLIGHT: usize = 8;
+/// Finished meshes handed to the renderer per frame, so GPU uploads are spread out.
+const MAX_UPLOADS_PER_FRAME: usize = 4;
+/// Finished chunks inserted per frame: spreads out the relights and meshes each insert
+/// sets off.
+const MAX_INSERTS_PER_FRAME: usize = 4;
+/// The most chunks generating at once. Enough to keep every worker busy, few enough
+/// that a fast turn doesn't queue up chunks that are out of range by the time they run.
+const MAX_GEN_IN_FLIGHT: usize = 16;
+/// A mesh reads light from the 3x3x3 chunks around it, and a relight's region is the
+/// same size, so chunks within this many chunks of each other interact.
+const LIGHT_INTERACTION_RADIUS: i32 = 2;
+/// Main-thread time per frame for starting relights and applying finished ones.
+const LIGHT_BUDGET: std::time::Duration = std::time::Duration::from_millis(3);
+
+/// Main-thread time per game tick for flowing water and lava.
+const FLOW_BUDGET: std::time::Duration = std::time::Duration::from_millis(3);
+/// How many game ticks flowing liquid waits when light is being worked out round it.
+const FLOW_RETRY: u64 = 3;
+/// A chunk's size on each axis, in blocks.
+const CHUNK_SIZE: [i32; 3] = [CHUNK_X as i32, CHUNK_Y as i32, CHUNK_Z as i32];
+
+/// Why an edit didn't happen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditError {
+    /// The position isn't in a loaded chunk.
+    NotLoaded,
+    /// Light is being worked out near it on another thread, and an edit now would be
+    /// overwritten when that finishes. Rare and brief: try again next frame.
+    Busy,
+    /// Water was put into a block that can't hold it (a full block, like stone).
+    CantHoldFluid,
+}
+
+/// How much work the world has on, for the debug screen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WorldStats {
+    /// Chunks loaded.
+    pub loaded: usize,
+    /// Chunks generating on worker threads, or generated and waiting to be inserted.
+    pub generating: usize,
+    /// Relights running on worker threads.
+    pub lighting: usize,
+    /// Meshes being built on worker threads.
+    pub meshing: usize,
+    /// Chunks that have changed and are waiting for a mesh job.
+    pub waiting_to_mesh: usize,
+    /// Cells of water and lava waiting to flow.
+    pub flowing: usize,
+    /// Sections with a mesh on the GPU.
+    pub drawn_sections: usize,
+}
+
+/// The world: every loaded block, and the machinery that loads, lights and meshes them.
 pub struct World {
-    /// The blocks of every loaded chunk. Shared, so a relight job can hold a chunk
-    /// without copying it: an edit copies it first only if a job is holding it
-    /// (`Arc::make_mut`).
-    chunks: HashMap<ChunkPos, Arc<Chunk>>,
-    /// Block and sky light per chunk, shared in the same way. A chunk has an entry here
-    /// exactly when it has one in `chunks`.
-    lights: HashMap<ChunkPos, Arc<ChunkLight>>,
-    /// Chunks whose mesh is out of date.
-    dirty: HashSet<ChunkPos>,
-    /// Chunks that have been inserted but not yet handed to a relight job.
-    unlit: HashSet<ChunkPos>,
-    /// Bumped every time a chunk's mesh inputs change, so a finished mesh job
-    /// can tell whether the chunk has changed since it started, and be discarded
-    /// if it has.
-    versions: HashMap<ChunkPos, u64>,
-    /// The next version number to hand out. Shared by all chunks, so versions are
-    /// unique across the world, not just per chunk.
-    next_version: u64,
+    /// The chunks, their light, and what needs meshing or lighting.
+    store: ChunkStore,
+    /// Generates chunks on worker threads. Owns the world generator.
+    gen_scheduler: GenScheduler,
+    /// Computes chunk light on worker threads.
+    light_scheduler: LightScheduler,
+    /// Builds chunk meshes on worker threads.
+    mesh_scheduler: MeshScheduler,
+    /// Which sections the camera might see, and which have meshes: only those are
+    /// meshed and sent to the renderer (cave culling).
+    residency: Residency,
+    /// The time of year plants are drawn at, 0 (the start of January) to 1: set by
+    /// [`World::set_plant_season`], stamped on every mesh job.
+    plant_season: f32,
+    /// The water and lava with somewhere to go, and when.
+    flow: FlowQueue,
+    /// Water and lava that would run into chunks that aren't loaded, by the chunk it's waiting
+    /// for.
+    held_back: HashMap<ChunkPos, Vec<Cell>>,
+    /// What has changed in every chunk visited since worldgen made it, and where it's written.
+    saves: Saves,
 }
 
-// ---- coordinates ----
-
-/// Splits a world position into (chunk position, local position inside that chunk).
-/// Euclidean division, so negative coordinates land in the right chunk.
-///
-/// * `p`: The position, in world coordinates.
-///
-/// Returns the chunk the position is in, and its offset inside that chunk, from 0 up
-/// to (but not including) the chunk size on each axis.
-pub fn split_world_pos(p: [i32; 3]) -> (ChunkPos, [usize; 3]) {
-    let size = [CHUNK_X as i32, CHUNK_Y as i32, CHUNK_Z as i32];
-    let mut chunk = [0; 3];
-    let mut local = [0usize; 3];
-    for i in 0..3 {
-        chunk[i] = p[i].div_euclid(size[i]);
-        local[i] = p[i].rem_euclid(size[i]) as usize;
-    }
-    (chunk, local)
+/// The squared distance between two chunk positions, in chunks. Squared, because it's
+/// only used to sort by nearness.
+fn chunk_dist2(a: ChunkPos, b: ChunkPos) -> i64 {
+    (0..3).map(|i| (a[i] as i64 - b[i] as i64).pow(2)).sum()
 }
 
-// ---- generation ----
-
-/// The engine block for a worldgen block.
+/// The chunks with a cell within `reach` blocks of a cell, across (some may come more than once).
 ///
-/// * `block`: What worldgen put in the cell.
-fn block_from_terrain(block: TerrainBlock) -> BlockId {
-    match block {
-        TerrainBlock::Air => BlockId::Air,
-        TerrainBlock::Stone => BlockId::Stone,
-        TerrainBlock::Dirt => BlockId::Dirt,
-        TerrainBlock::Grass => BlockId::Grass,
-        TerrainBlock::Sand => BlockId::Sand,
-        TerrainBlock::Gravel => BlockId::Gravel,
-        TerrainBlock::Water => BlockId::Water,
-        TerrainBlock::Snow => BlockId::Snow,
-        TerrainBlock::Ice => BlockId::Ice,
-        TerrainBlock::YellowSand => BlockId::YellowSand,
-        TerrainBlock::RedSand => BlockId::RedSand,
-        TerrainBlock::BrownSand => BlockId::BrownSand,
-        TerrainBlock::WhiteSand => BlockId::WhiteSand,
-        TerrainBlock::PinkSand => BlockId::PinkSand,
-        TerrainBlock::BlackSand => BlockId::BlackSand,
-        TerrainBlock::GreenSand => BlockId::GreenSand,
-        TerrainBlock::YellowSandstone => BlockId::YellowSandstone,
-        TerrainBlock::RedSandstone => BlockId::RedSandstone,
-        TerrainBlock::BrownSandstone => BlockId::BrownSandstone,
-        TerrainBlock::WhiteSandstone => BlockId::WhiteSandstone,
-        TerrainBlock::PinkSandstone => BlockId::PinkSandstone,
-        TerrainBlock::BlackSandstone => BlockId::BlackSandstone,
-        TerrainBlock::GreenSandstone => BlockId::GreenSandstone,
-        TerrainBlock::Mud => BlockId::Mud,
-        TerrainBlock::DryMud => BlockId::DryMud,
-        TerrainBlock::SaltedEarth => BlockId::SaltedEarth,
-        TerrainBlock::Rock(rock, form) => BlockId::Rock(rock, form),
-        TerrainBlock::BituminousCoal => BlockId::BituminousCoal,
-        TerrainBlock::Lignite => BlockId::Lignite,
-        TerrainBlock::Calcite(spike) => BlockId::Calcite(spike),
-        TerrainBlock::Icicle(spike) => BlockId::Icicle(spike),
-        TerrainBlock::Wood(wood, part) => BlockId::Wood(wood, part),
-        TerrainBlock::FallenLeaves(wood, layers) => BlockId::FallenLeaves(wood, layers),
-        TerrainBlock::Stick(shape) => BlockId::Stick(shape),
-        TerrainBlock::Pinecone => BlockId::Pinecone,
-        TerrainBlock::ShortGrass(species, height) => BlockId::ShortGrass(species, height),
-        TerrainBlock::Plant(plant) => BlockId::Plant(plant),
-    }
+/// * `cell`: The cell.
+/// * `reach`: How far, in blocks: less than a chunk.
+fn chunks_within([x, y, z]: Cell, reach: i32) -> impl Iterator<Item = ChunkPos> {
+    [(-1, -1), (-1, 1), (1, -1), (1, 1)]
+        .into_iter()
+        .map(move |(dx, dz)| split_world_pos([x + dx * reach, y, z + dz * reach]).0)
 }
 
-/// Copies worldgen's chunk into an engine chunk: its blocks, and each column's
-/// climate. Both lay blocks out x fastest, then y, then z, so this walks both in
-/// memory order.
+/// Whether cave culling is off for a camera at `eye`: it's below the world, or inside
+/// an opaque block (as a spectator flying through rock is).
 ///
-/// * `terrain`: The generated chunk.
-pub(crate) fn chunk_from_terrain(terrain: &TerrainChunk) -> Chunk {
-    let mut chunk = Chunk::new();
-    for z in 0..CHUNK_Z {
-        for y in 0..CHUNK_Y {
-            for x in 0..CHUNK_X {
-                chunk.set(x, y, z, block_from_terrain(terrain.get(x, y, z)));
-            }
-        }
-        for x in 0..CHUNK_X {
-            chunk.set_climate(x, z, terrain.climate(x, z));
-        }
-    }
-    chunk
+/// * `store`: The chunks.
+/// * `eye`: The camera's position, in blocks.
+fn sees_everything(store: &ChunkStore, eye: [f32; 3]) -> bool {
+    let cell = eye.map(|c| c.floor() as i32);
+    cell[1] < 0 || store.block(cell).is_some_and(|b| b.is_opaque())
 }
 
-/// Generates one chunk of terrain with the TFC-style world generator.
+/// Every section of every loaded chunk within `radius` chunks (across) of the camera:
+/// what's wanted with culling off.
 ///
-/// The world is one chunk tall, so only chunks at y = 0 have terrain; any other
-/// height comes back as all air. Local y 0 is TFC's y = -64 (`worldgen::fill::MIN_Y`),
-/// so TFC's sea level of 63 is engine y = 127.
-///
-/// * `generator`: The world's generator, shared between threads.
-/// * `pos`: The chunk to generate.
-///
-/// Returns the chunk's blocks. Its light isn't computed here: a new chunk starts dark
-/// and is lit by a relight after it's inserted.
-pub fn generate_chunk(generator: &ChunkGenerator, pos: ChunkPos) -> Chunk {
-    if pos[1] != 0 {
-        return Chunk::new();
-    }
-    chunk_from_terrain(&generator.generate(pos[0], pos[2]))
-}
-
-// ---- test terrain ----
-//
-// The old hand-made terrain, kept for the lighting tests: they need fixed shapes (a
-// dark tunnel, a lit shaft, a shaded overhang) that don't change with worldgen.
-
-/// Deterministic per-column decision, from world coordinates only, so every chunk
-/// agrees about it and regeneration gives the same lamps.
-///
-/// * `world_x`, `world_z`: The column, in world coordinates.
-///
-/// Returns whether this column gets a lamp on its surface.
-#[cfg(test)]
-fn is_lamp_column(world_x: i32, world_z: i32) -> bool {
-    // One guaranteed lamp on a chunk border (x = 15 | 16) near spawn.
-    if (world_x, world_z) == (15, 8) {
-        return true;
-    }
-    let h = (world_x as u32).wrapping_mul(73856093) ^ (world_z as u32).wrapping_mul(19349663);
-    h.is_multiple_of(97) // roughly 1 column in 97: about 2 or 3 lamps per chunk
-}
-
-/// The terrain's average height, in blocks.
-#[cfg(test)]
-const BASE_HEIGHT: f32 = 64.0;
-/// Height of the test overhang's slab: above the tallest terrain (about 81).
-#[cfg(test)]
-const SLAB_Y: usize = 96;
-
-/// Test-only terrain from world coordinates: a sine/cosine heightmap with
-/// grass on top, dirt below it, stone deeper, and the occasional lamp on the surface.
-///
-/// For testing sky light, every chunk also gets the same three features (by local
-/// coordinates, so they repeat across the grid):
-///  - a tunnel running along x through the terrain, which is dark inside,
-///  - a skylight shaft from the tunnel up to open air, where sky light pours in,
-///  - a stone slab on a pillar: an overhang with a shaded pocket under it.
-///
-/// * `_seed`: The world seed. Not used yet: the terrain is a fixed formula.
-/// * `pos`: The chunk to generate.
-///
-/// Returns the chunk's blocks. Its light isn't computed here: a new chunk starts dark
-/// and is lit by a relight after it's inserted.
-#[cfg(test)]
-pub fn test_chunk(_seed: u64, pos: ChunkPos) -> Chunk {
-    let mut chunk = Chunk::new();
-    for z in 0..CHUNK_Z {
-        for x in 0..CHUNK_X {
-            let world_x = pos[0] * CHUNK_X as i32 + x as i32;
-            let world_z = pos[2] * CHUNK_Z as i32 + z as i32;
-            let height = (BASE_HEIGHT
-                + 8.0 * (world_x as f32 * 0.05).sin()
-                + 6.0 * (world_z as f32 * 0.04).cos()
-                + 3.0 * ((world_x + world_z) as f32 * 0.13).sin()) as i32;
-            for y in 0..CHUNK_Y {
-                let wy = pos[1] * CHUNK_Y as i32 + y as i32;
-                let depth = height - 1 - wy; // 0 = the surface block
-                let block = match depth {
-                    i32::MIN..=-1 => continue, // above the surface: air
-                    0 => BlockId::Grass,
-                    1..=3 => BlockId::Dirt,
-                    _ => BlockId::Stone,
-                };
-                chunk.set(x, y, z, block);
-            }
-
-            // Tunnel: 3 high, 4 wide, running the full width of the chunk along x.
-            if (6..=9).contains(&z) {
-                for y in 3..=5 {
-                    chunk.set(x, y, z, BlockId::Air);
-                }
-            }
-            // Skylight shaft: from the tunnel's roof straight up to the top.
-            if (12..=13).contains(&x) && (7..=8).contains(&z) {
-                for y in 3..CHUNK_Y {
-                    chunk.set(x, y, z, BlockId::Air);
-                }
-            }
-
-            // A lamp on top of the surface block, if this column has one AND that
-            // height falls inside this chunk (it won't for the chunks above/below).
-            // Not over a carved-out column, where there's nothing to stand on.
-            if is_lamp_column(world_x, world_z) {
-                let lamp_y = height - pos[1] * CHUNK_Y as i32; // local y of the air cell
-                if (1..CHUNK_Y as i32).contains(&lamp_y)
-                    && chunk.get(x, lamp_y as usize - 1, z) != Some(BlockId::Air)
-                {
-                    chunk.set(x, lamp_y as usize, z, BlockId::Lamp);
-                }
+/// * `store`: The chunks.
+/// * `camera`: The camera's section.
+/// * `radius`: How far, in chunks.
+fn loaded_sections_around(store: &ChunkStore, camera: SectionPos, radius: i32) -> Vec<SectionPos> {
+    let [cx, _, cz] = camera;
+    let mut sections = Vec::new();
+    for z in cz - radius..=cz + radius {
+        for x in cx - radius..=cx + radius {
+            if store.contains([x, 0, z]) {
+                sections.extend((0..SECTIONS as i32).map(|y| [x, y, z]));
             }
         }
     }
-
-    // The overhang: an 8x8 slab at y = 13, held up by a pillar at one corner.
-    // Added last so it overwrites whatever terrain is there.
-    for z in 2..=9 {
-        for x in 2..=9 {
-            chunk.set(x, SLAB_Y, z, BlockId::Stone);
-        }
-    }
-    for y in 0..=SLAB_Y {
-        chunk.set(2, y, 2, BlockId::Stone);
-    }
-    chunk
+    sections
 }
 
-// ---- lighting over the whole world ----
-
-/// The flood fill's view of the world. Unloaded space is opaque and dark, so light
-/// never tries to enter a chunk that doesn't exist.
+/// The section a point is in. Its y is outside the world (below 0 or above the top
+/// section) for a point above or below it.
 ///
-/// The setters panic if asked to write into an unloaded chunk. That can't happen
-/// through the flood fill, which never writes into opaque cells, and unloaded space
-/// is opaque.
-impl LightGrid for World {
-    fn is_opaque(&self, pos: [i32; 3]) -> bool {
-        let (chunk_pos, [x, y, z]) = split_world_pos(pos);
-        match self.chunks.get(&chunk_pos) {
-            Some(chunk) => chunk.get(x, y, z).is_none_or(|b| b.is_opaque()),
-            None => true,
-        }
-    }
-    fn dims_sky(&self, pos: [i32; 3]) -> bool {
-        let (chunk_pos, [x, y, z]) = split_world_pos(pos);
-        self.chunks
-            .get(&chunk_pos)
-            .and_then(|chunk| chunk.get(x, y, z))
-            .is_some_and(|b| b.dims_sky())
-    }
-
-    fn block_light(&self, pos: [i32; 3]) -> u8 {
-        let (chunk_pos, [x, y, z]) = split_world_pos(pos);
-        self.lights
-            .get(&chunk_pos)
-            .and_then(|l| l.get(x, y, z))
-            .unwrap_or(0)
-    }
-
-    fn set_block_light(&mut self, pos: [i32; 3], level: u8) {
-        let (chunk_pos, [x, y, z]) = split_world_pos(pos);
-        let light = self
-            .lights
-            .get_mut(&chunk_pos)
-            .expect("set_block_light in an unloaded chunk: spread should have stopped at it");
-        Arc::make_mut(light).set(x, y, z, level);
-    }
-
-    fn sky_light(&self, pos: [i32; 3]) -> u8 {
-        let (chunk_pos, [x, y, z]) = split_world_pos(pos);
-        self.lights
-            .get(&chunk_pos)
-            .and_then(|l| l.get_sky(x, y, z))
-            .unwrap_or(0)
-    }
-
-    fn set_sky_light(&mut self, pos: [i32; 3], level: u8) {
-        let (chunk_pos, [x, y, z]) = split_world_pos(pos);
-        let light = self
-            .lights
-            .get_mut(&chunk_pos)
-            .expect("set_sky_light in an unloaded chunk: spread should have stopped at it");
-        Arc::make_mut(light).set_sky(x, y, z, level);
-    }
+/// * `point`: A point in the world, in blocks.
+fn section_at(point: [f32; 3]) -> SectionPos {
+    let [x, _, z] = chunk_at(point);
+    [x, (point[1] / SECTION_HEIGHT as f32).floor() as i32, z]
 }
 
-/// For one axis and a neighbour offset `d` (-1, 0 or +1): the first padded coordinate
-/// that neighbour covers, the first local coordinate to read from it, and how many cells.
+/// The chunk a point is in. Only x and z vary: the world is one chunk high.
 ///
-/// Used to copy a chunk and its one-cell border slab by slab.
-///
-/// * `d`: Which neighbour along this axis: -1 before, 0 the chunk itself, +1 after.
-/// * `size`: The chunk's size along this axis.
-///
-/// Returns (first padded coordinate, first local coordinate in that neighbour, cell
-/// count). A neighbour contributes a single layer, and the chunk itself contributes
-/// all of its cells.
-fn overlap(d: i32, size: usize) -> (isize, usize, usize) {
-    match d {
-        -1 => (-1, size - 1, 1), // our -1 border cell is the neighbour's last cell
-        0 => (0, 0, size),       // our own chunk
-        _ => (size as isize, 0, 1), // our +1 border cell is the neighbour's first cell
-    }
-}
-
-/// Up to `limit` positions from `set` accepted by `include`, nearest to `near` first.
-/// Ties break on position, so the order is deterministic.
-///
-/// Doesn't sort the whole set: it picks out the `limit` nearest in linear time, then
-/// sorts only those.
-///
-/// * `set`: The chunks to choose from.
-/// * `near`: The chunk to measure distance from.
-/// * `limit`: The most positions to return.
-/// * `include`: Called for each chunk; those it rejects are skipped.
-///
-/// Returns the chosen positions, nearest first.
-fn nearest_in(
-    set: &HashSet<ChunkPos>,
-    near: ChunkPos,
-    limit: usize,
-    mut include: impl FnMut(ChunkPos) -> bool,
-) -> Vec<ChunkPos> {
-    let dist2 = |p: ChunkPos| -> i64 {
-        let d = |i: usize| p[i] as i64 - near[i] as i64;
-        d(0) * d(0) + d(1) * d(1) + d(2) * d(2)
-    };
-
-    let mut candidates: Vec<(i64, ChunkPos)> = set
-        .iter()
-        .copied()
-        .filter(|&p| include(p))
-        .map(|p| (dist2(p), p))
-        .collect();
-
-    if candidates.len() > limit {
-        // Linear-time partition: the `limit` smallest end up in front.
-        candidates.select_nth_unstable(limit);
-        candidates.truncate(limit);
-    }
-    candidates.sort_unstable();
-
-    candidates.into_iter().map(|(_, p)| p).collect()
+/// * `point`: A point in the world, in blocks.
+fn chunk_at(point: [f32; 3]) -> ChunkPos {
+    [
+        (point[0] / CHUNK_X as f32).floor() as i32,
+        0,
+        (point[2] / CHUNK_Z as f32).floor() as i32,
+    ]
 }
 
 impl World {
-    // ---- construction and versioning ----
-
-    /// Creates a world with no chunks.
-    pub fn new() -> Self {
+    /// A world for a seed, with no chunks loaded yet.
+    ///
+    /// * `seed`: The world seed.
+    /// * `folder`: Where its changes are saved, and (in `cache`) the chunks it generates, or `None`
+    ///   to keep the changes in memory and generate chunks every time.
+    fn empty(seed: u32, folder: Option<PathBuf>) -> Self {
+        let cache = folder
+            .as_ref()
+            .map(|folder| Arc::new(ChunkCache::new(&folder.join("cache"), seed)));
         Self {
-            chunks: HashMap::new(),
-            lights: HashMap::new(),
-            dirty: HashSet::new(),
-            unlit: HashSet::new(),
-            versions: HashMap::new(),
-            next_version: 1,
+            store: ChunkStore::new(),
+            gen_scheduler: GenScheduler::new(Arc::new(ChunkGenerator::new(seed)), cache),
+            light_scheduler: LightScheduler::new(),
+            mesh_scheduler: MeshScheduler::new(),
+            residency: Residency::new(),
+            plant_season: 0.5,
+            flow: FlowQueue::default(),
+            held_back: HashMap::new(),
+            saves: Saves::new(folder),
         }
     }
 
-    /// Hands out the next version number. Never repeats.
-    fn next_version(&mut self) -> u64 {
-        let version = self.next_version;
-        self.next_version += 1;
-        version
+    /// A world for a seed, with the chunk at a point already loaded (on this thread, so it's
+    /// there to stand on and look at from the first frame). The rest streams in around the focus
+    /// passed to [`World::update`].
+    ///
+    /// * `seed`: The world seed.
+    /// * `start`: The point, in blocks.
+    /// * `folder`: Where its changes are saved and read from ([`save`]), or `None` to keep them
+    ///   in memory, for as long as the world lives.
+    pub fn new(seed: u32, start: [f32; 3], folder: Option<PathBuf>) -> Self {
+        let mut world = Self::empty(seed, folder);
+        let pos = chunk_at(start);
+        let mut chunk = generate_chunk(&ChunkGenerator::new(seed), pos);
+        let changes = world.saves.changes(pos);
+        if let Some(changes) = &changes {
+            chunk.restore(changes);
+        }
+        world.insert(pos, chunk, None, changes);
+        world
     }
 
-    /// The block at a WORLD position, or None if that chunk isn't loaded.
+    /// Puts a chunk in the world, and starts what can flow in it.
     ///
-    /// * `world_pos`: The position, in world coordinates.
-    pub fn block(&self, world_pos: [i32; 3]) -> Option<BlockId> {
-        let (chunk_pos, [x, y, z]) = split_world_pos(world_pos);
-        self.chunks.get(&chunk_pos)?.get(x, y, z)
+    /// * `pos`: Where it goes.
+    /// * `chunk`: Its blocks, with its changes put back.
+    /// * `visibility`: Its sections' visibility, if it's been worked out.
+    /// * `changes`: Its changes.
+    fn insert(
+        &mut self,
+        pos: ChunkPos,
+        chunk: Chunk,
+        visibility: Option<ChunkVisibility>,
+        changes: Option<Arc<ChunkChanges>>,
+    ) {
+        match visibility {
+            Some(visibility) => self
+                .store
+                .insert_chunk_with_visibility(pos, chunk, visibility),
+            None => self.store.insert_chunk(pos, chunk),
+        }
+        if let Some(changes) = changes {
+            let cells = changes.cells.iter().map(|&(index, ..)| index);
+            self.store.changed_before(pos, cells);
+        }
+        self.wake_fluids(pos);
     }
 
-    /// Queues a chunk for re-meshing and bumps its version, so any mesh job already
-    /// in flight for it is discarded as stale when it finishes.
-    ///
-    /// * `pos`: The chunk whose mesh is out of date.
-    fn mark_dirty(&mut self, pos: ChunkPos) {
-        let version = self.next_version();
-        self.versions.insert(pos, version);
-        self.dirty.insert(pos);
+    /// Saves everything that has changed since the last time. Takes a moment on this thread to
+    /// gather it; the files are written on another.
+    pub fn save(&mut self) {
+        // Water and lava with somewhere to go, by chunk: waiting its turn, or for a chunk.
+        let mut waking: HashMap<ChunkPos, Vec<u32>> = HashMap::new();
+        for cell in self
+            .flow
+            .cells()
+            .chain(self.held_back.values().flatten().copied())
+        {
+            let (pos, [x, y, z]) = split_world_pos(cell);
+            waking
+                .entry(pos)
+                .or_default()
+                .push(Chunk::index(x, y, z) as u32);
+        }
+        let changed: HashSet<ChunkPos> = self
+            .store
+            .changed_chunks()
+            .chain(waking.keys().copied())
+            .collect();
+        for pos in changed {
+            let waking = waking.remove(&pos).unwrap_or_default();
+            if let Some(changes) = self.store.changes(pos, waking) {
+                self.saves.keep(pos, changes);
+            }
+        }
+        self.saves.write();
     }
 
-    /// Marks every loaded chunk among the 26 around `pos` dirty. A chunk's mesh reads
-    /// a one-cell border of its neighbours, so their meshes go stale when `pos` changes.
+    /// Saves a small file of the game's own with the world.
     ///
-    /// * `pos`: The chunk that changed. It isn't marked itself.
-    fn mark_neighbours_dirty(&mut self, pos: ChunkPos) {
-        for dz in -1..=1 {
-            for dy in -1..=1 {
-                for dx in -1..=1 {
-                    if (dx, dy, dz) == (0, 0, 0) {
-                        continue;
-                    }
-                    let n = [pos[0] + dx, pos[1] + dy, pos[2] + dz];
-                    if self.chunks.contains_key(&n) {
-                        self.mark_dirty(n);
-                    }
-                }
+    /// * `name`: The file's name.
+    /// * `contents`: What's in it.
+    pub fn save_file(&self, name: &str, contents: Vec<u8>) {
+        self.saves.write_file(name, contents);
+    }
+
+    /// Before chunks are unloaded, keeps how they were left.
+    ///
+    /// * `leaving`: The chunks.
+    fn keep_changes(&mut self, leaving: &[ChunkPos]) {
+        if leaving.is_empty() {
+            return;
+        }
+        let mut waking: HashMap<ChunkPos, Vec<u32>> =
+            leaving.iter().map(|&pos| (pos, Vec::new())).collect();
+        let mut note = |cell: Cell| {
+            let (pos, [x, y, z]) = split_world_pos(cell);
+            let cells = waking.get_mut(&pos);
+            let leaves = cells.is_some();
+            if let Some(cells) = cells {
+                cells.push(Chunk::index(x, y, z) as u32);
+            }
+            leaves
+        };
+        self.flow.cells().for_each(|cell| {
+            note(cell);
+        });
+        // These go with their chunk: they'll be waiting again when it's back.
+        self.held_back.retain(|_, cells| {
+            cells.retain(|&cell| !note(cell));
+            !cells.is_empty()
+        });
+        for (pos, waking) in waking {
+            if let Some(changes) = self.store.changes(pos, waking) {
+                self.saves.keep(pos, changes);
             }
         }
     }
 
-    /// The version of a chunk's mesh inputs, or None if it isn't loaded.
+    // ---- reading ----
+
+    /// The block at a position, or `None` if it isn't loaded.
     ///
-    /// A mesh job records this when it starts. If the chunk's version is different
-    /// when the job finishes, the mesh is stale.
-    ///
-    /// * `pos`: The chunk to look up.
-    pub fn version(&self, pos: ChunkPos) -> Option<u64> {
-        self.versions.get(&pos).copied()
+    /// * `pos`: The position, in world blocks.
+    pub fn block(&self, pos: [i32; 3]) -> Option<BlockId> {
+        self.store.block(pos)
     }
 
-    // ---- chunk storage ----
-
-    /// Adds or replaces a chunk. It starts out dark, dirty and unlit, and its loaded
-    /// neighbours are dirtied too, since their border faces change.
+    /// The water at a position: plain water, or water a block there holds (a
+    /// waterlogged plant). `None` if there's none, or the position isn't loaded.
     ///
-    /// * `pos`: Where the chunk goes.
-    /// * `chunk`: The chunk's blocks.
-    pub fn insert_chunk(&mut self, pos: ChunkPos, chunk: Chunk) {
-        self.chunks.insert(pos, Arc::new(chunk));
-        self.lights.insert(pos, Arc::new(ChunkLight::new()));
-        self.unlit.insert(pos);
-        self.mark_dirty(pos);
-        self.mark_neighbours_dirty(pos);
+    /// * `pos`: The position, in world blocks.
+    pub fn fluid(&self, pos: [i32; 3]) -> Option<Fluid> {
+        self.store.fluid(pos)
     }
 
-    /// Removes a chunk. Its position stays in the dirty set so the renderer drops the
-    /// GPU mesh, and its neighbours re-mesh now that their border faces are exposed.
-    /// Does nothing if the chunk isn't loaded.
+    /// Whether a position is loaded.
     ///
-    /// Light that this chunk had spread into its neighbours is not taken back.
+    /// * `pos`: The position, in world blocks.
+    #[cfg(test)]
+    pub fn is_loaded(&self, pos: [i32; 3]) -> bool {
+        self.store.contains(split_world_pos(pos).0)
+    }
+
+    /// The climate of a column, or `None` if it isn't loaded.
     ///
-    /// * `pos`: The chunk to remove.
-    pub fn remove_chunk(&mut self, pos: ChunkPos) {
-        if self.chunks.remove(&pos).is_some() {
-            self.versions.remove(&pos);
-            self.lights.remove(&pos);
-            self.unlit.remove(&pos);
-            self.dirty.insert(pos);
-            self.mark_neighbours_dirty(pos);
+    /// * `x`, `z`: The column, in world blocks.
+    pub fn climate_at(&self, x: i32, z: i32) -> Option<ColumnClimate> {
+        let (chunk, [lx, _, lz]) = split_world_pos([x, 0, z]);
+        Some(self.store.chunk(chunk)?.climate(lx, lz))
+    }
+
+    /// The y of the highest block in a column that isn't air (water and plants count),
+    /// or `None` if the column isn't loaded or is empty to the bottom.
+    ///
+    /// * `x`, `z`: The column, in world blocks.
+    pub fn top_block_y(&self, x: i32, z: i32) -> Option<i32> {
+        let (chunk, [lx, _, lz]) = split_world_pos([x, 0, z]);
+        let chunk = self.store.chunk(chunk)?;
+        (0..CHUNK_Y)
+            .rev()
+            .find(|&y| chunk.get(lx, y, lz) != Some(BlockId::Air))
+            .map(|y| y as i32)
+    }
+
+    /// The height rain falls to in a column: the top of its highest block that stops it (a full
+    /// block, leaves, water or lava: Minecraft's `MOTION_BLOCKING`). Plants don't.
+    ///
+    /// * `x`, `z`: The column, in world blocks.
+    ///
+    /// Returns 0 if nothing does, and `None` if it isn't loaded.
+    pub fn rain_lands_at(&self, x: i32, z: i32) -> Option<i32> {
+        let (chunk, [lx, _, lz]) = split_world_pos([x, 0, z]);
+        let chunk = self.store.chunk(chunk)?;
+        let stops = |&y: &usize| {
+            chunk.row(y, lz)[lx] != BlockId::Air
+                && (chunk.dims_sky(lx, y, lz)
+                    || chunk.row(y, lz)[lx].is_opaque()
+                    || chunk.row(y, lz)[lx].liquid().is_some())
+        };
+        let top = (0..CHUNK_Y).rev().find(stops);
+        Some(top.map_or(0, |y| y as i32 + 1))
+    }
+
+    /// The block light at a position, 0 to 15: none if it isn't loaded.
+    ///
+    /// * `pos`: The position, in world blocks.
+    pub fn block_light(&self, pos: [i32; 3]) -> u8 {
+        LightGrid::block_light(&self.store, pos)
+    }
+
+    /// Every loaded block within `radius` blocks of `centre` (a sphere: the distance
+    /// between block positions, so radius 1 is the centre and its six neighbours).
+    /// Unloaded positions are skipped.
+    ///
+    /// * `centre`: The middle, in world blocks.
+    /// * `radius`: How far out, in blocks.
+    #[cfg(test)]
+    pub fn blocks_in_radius(
+        &self,
+        centre: [i32; 3],
+        radius: i32,
+    ) -> impl Iterator<Item = ([i32; 3], BlockId)> + '_ {
+        let r = radius.max(0);
+        (-r..=r).flat_map(move |dz| {
+            (-r..=r).flat_map(move |dy| {
+                (-r..=r).filter_map(move |dx| {
+                    if dx * dx + dy * dy + dz * dz > r * r {
+                        return None;
+                    }
+                    let pos = [centre[0] + dx, centre[1] + dy, centre[2] + dz];
+                    Some((pos, self.block(pos)?))
+                })
+            })
+        })
+    }
+
+    /// The first block that isn't air, water or lava along a ray, within `reach`, and the face
+    /// it was hit on. Water and lava are looked through, as Minecraft's block raycast does
+    /// (`ClipContext.Fluid.NONE`). Unloaded
+    /// space can't be hit.
+    ///
+    /// * `origin`: Where the ray starts, in world blocks.
+    /// * `direction`: Which way it goes. Needn't be normalised.
+    /// * `reach`: How far it goes, in blocks.
+    pub fn raycast(&self, origin: [f32; 3], direction: [f32; 3], reach: f32) -> Option<RayHit> {
+        raycast::raycast(origin, direction, reach, |p| {
+            self.block(p)
+                .is_some_and(|b| b != BlockId::Air && b.liquid().is_none())
+        })
+    }
+
+    /// The forest type of the chunk a column is in: how wooded the worldgen made it.
+    /// Comes from the world generator, so it's known whether or not the chunk is loaded.
+    ///
+    /// * `x`, `z`: The column, in world blocks.
+    pub fn forest_type_at(&self, x: i32, z: i32) -> ForestType {
+        let (chunk, _) = split_world_pos([x, 0, z]);
+        self.gen_scheduler
+            .generator()
+            .forest_type(chunk[0], chunk[2])
+    }
+
+    /// How much work the world has on: chunks loaded, and the jobs queued and running.
+    pub fn stats(&self) -> WorldStats {
+        WorldStats {
+            loaded: self.store.chunk_positions().count(),
+            generating: self.gen_scheduler.in_flight_count(),
+            lighting: self.light_scheduler.in_flight_count(),
+            meshing: self.mesh_scheduler.in_flight_count(),
+            waiting_to_mesh: self.store.dirty_count(),
+            flowing: self.flow.len(),
+            drawn_sections: self.residency.drawn_count(),
         }
     }
 
-    /// A loaded chunk's blocks, or None if it isn't loaded.
-    ///
-    /// * `pos`: The chunk to look up.
-    #[allow(dead_code)]
-    pub fn chunk(&self, pos: ChunkPos) -> Option<&Chunk> {
-        self.chunks.get(&pos).map(Arc::as_ref)
+    /// Every section the renderer has a mesh for, for the game to pick what to draw.
+    pub fn drawn_sections(&self) -> impl Iterator<Item = SectionPos> + '_ {
+        self.residency.drawn_sections()
     }
 
-    /// Whether a chunk is loaded.
-    ///
-    /// * `pos`: The chunk to check.
-    pub fn contains(&self, pos: ChunkPos) -> bool {
-        self.chunks.contains_key(&pos)
-    }
+    // ---- editing ----
 
-    /// The positions of every loaded chunk, in no particular order.
-    pub fn chunk_positions(&self) -> impl Iterator<Item = ChunkPos> + '_ {
-        self.chunks.keys().copied()
-    }
-
-    /// Edits one block by WORLD position. Returns false if that chunk isn't loaded.
-    /// Fixes the light the edit changed (both channels), then re-meshes every chunk that
-    /// reads a changed cell: the edited cell itself, plus anything the light change reached.
+    /// Puts a block at a position. Fixes the light the change affects and redraws
+    /// everything it touches; the caller does nothing else.
     ///
-    /// The light is fixed immediately and on the calling thread. The caller must make
-    /// sure no relight job is in flight nearby (see `LightScheduler::conflicts`),
-    /// or its older snapshot would overwrite the result when it's applied.
-    ///
-    /// * `world_pos`: The block to change, in world coordinates.
+    /// * `pos`: The position, in world blocks.
     /// * `block`: What to put there.
     ///
-    /// Returns `true` if the chunk is loaded (even if the block was already that, in
-    /// which case nothing changes), and `false` if it isn't.
-    #[allow(dead_code)]
-    pub fn set_block(&mut self, world_pos: [i32; 3], block: BlockId) -> bool {
-        let (chunk_pos, [x, y, z]) = split_world_pos(world_pos);
-
-        let Some(chunk) = self.chunks.get_mut(&chunk_pos) else {
-            return false;
-        };
-
-        // Nothing changed, so nothing needs re-meshing or re-lighting.
-        if chunk.get(x, y, z) == Some(block) {
-            return true;
+    /// Returns `Err(EditError::NotLoaded)` if the position isn't loaded, or
+    /// `Err(EditError::Busy)` if light is being worked out nearby (try again next
+    /// frame). Setting a block to what it already is succeeds and changes nothing.
+    ///
+    /// This replaces the whole cell: any water a block there held goes too. To take a
+    /// block away and leave its water, use [`World::remove_block`].
+    ///
+    /// Half of a tall plant can't stand on its own (TFC's `TFCTallGrassBlock.updateShape`
+    /// turns a half whose partner has gone into air): replacing either half takes the
+    /// other with it, leaving the water its cell held. Its partner is in the same column,
+    /// so in the same chunk, so it's always editable when this cell is.
+    pub fn set_block(&mut self, pos: [i32; 3], block: BlockId) -> Result<(), EditError> {
+        self.check_editable(pos)?;
+        if self.block(pos) != Some(block) {
+            self.store.replace_block(pos, block);
+            flow::disturbed(&mut self.store, &mut self.flow, pos);
         }
+        Ok(())
+    }
 
-        Arc::make_mut(chunk).set(x, y, z, block);
+    /// Takes away the block at a position, leaving whatever water its cell held: a
+    /// waterlogged plant leaves water, anything else leaves air (as Minecraft's
+    /// `Level.destroyBlock` puts the cell's fluid back). Plain water is taken away too:
+    /// it holds itself, so it stays.
+    ///
+    /// * `pos`: The position, in world blocks.
+    ///
+    /// Returns the same errors as [`World::set_block`].
+    pub fn remove_block(&mut self, pos: [i32; 3]) -> Result<(), EditError> {
+        let left = self.fluid(pos).map_or(BlockId::Air, BlockId::Water);
+        self.set_block(pos, left)
+    }
 
-        // An open cell in a chunk's top layer is a sky source (same assumption as
-        // relight_region: the chunk reaches the top of the world).
-        let sky_emits = if y == CHUNK_Y - 1 && !block.is_opaque() {
-            MAX_LIGHT
+    /// Puts water into a cell, or takes it out, keeping the block there: in air it
+    /// makes plain water (and taking water out of plain water leaves air), and a block
+    /// that can hold water ([`BlockId::can_hold_fluid`]) becomes waterlogged. Fixes
+    /// light and redraws, like [`World::set_block`].
+    ///
+    /// * `pos`: The position, in world blocks.
+    /// * `fluid`: The water to put there, or `None` to take it out.
+    ///
+    /// Returns the same errors as [`World::set_block`], and
+    /// `Err(EditError::CantHoldFluid)` if the block there can't hold water.
+    #[allow(dead_code)] // Not used by the game yet: buckets, and placing into water.
+    pub fn set_fluid(&mut self, pos: [i32; 3], fluid: Option<Fluid>) -> Result<(), EditError> {
+        self.check_editable(pos)?;
+        match self.store.set_fluid(pos, fluid) {
+            Some(true) => {
+                flow::disturbed(&mut self.store, &mut self.flow, pos);
+                Ok(())
+            }
+            Some(false) => Err(EditError::CantHoldFluid),
+            None => Err(EditError::NotLoaded),
+        }
+    }
+
+    /// Whether a position can be edited this frame.
+    ///
+    /// * `pos`: The position, in world blocks.
+    ///
+    /// Returns `Err(EditError::NotLoaded)` if it isn't loaded, or `Err(EditError::Busy)`
+    /// if a relight is in flight near it.
+    fn check_editable(&self, pos: [i32; 3]) -> Result<(), EditError> {
+        let (chunk, _) = split_world_pos(pos);
+        if !self.store.contains(chunk) {
+            return Err(EditError::NotLoaded);
+        }
+        // A relight in flight near the edit would overwrite the edit's light with a
+        // snapshot taken before it.
+        if self.light_scheduler.conflicts(chunk) {
+            return Err(EditError::Busy);
+        }
+        Ok(())
+    }
+
+    // ---- once a frame ----
+
+    /// Sets the time of year plants are drawn at (which stage of its life each is in).
+    /// When it changes, every loaded chunk that may hold a plant that looks different
+    /// at other times of year is meshed again.
+    ///
+    /// Meant to move on a day at a time, as TFC's plants change on block ticks rather
+    /// than smoothly: each change remeshes those chunks.
+    ///
+    /// * `time_of_year`: 0 (the start of January) to 1.
+    pub fn set_plant_season(&mut self, time_of_year: f32) {
+        if time_of_year != self.plant_season {
+            self.plant_season = time_of_year;
+            self.store.mark_seasonal_dirty();
+        }
+    }
+
+    /// A game tick (a twentieth of a second) of flowing water and lava: gives every cell whose
+    /// turn has come its turn ([`flow::tick`]), in the order they were asked for, for as long as
+    /// [`FLOW_BUDGET`] lasts. The rest take theirs next tick, so a great flood slows down, not
+    /// the game.
+    ///
+    /// A cell waits if chunks it might look at aren't loaded ([`World::hold_fluids_back`]), or if
+    /// light is being worked out near it, which an edit would upset (as in
+    /// [`World::set_block`]).
+    pub fn tick_fluids(&mut self) {
+        self.flow.advance();
+        let start = std::time::Instant::now();
+        // Whether light is being worked out round a chunk: the same all tick, and slow to ask.
+        let mut busy_chunks: HashMap<ChunkPos, bool> = HashMap::new();
+        while start.elapsed() < FLOW_BUDGET {
+            let Some(cell) = self.flow.next_due() else {
+                break;
+            };
+            if self.block(cell).is_none() {
+                continue; // unloaded since
+            }
+            if let Some(missing) =
+                chunks_within(cell, flow::REACH).find(|&chunk| !self.store.contains(chunk))
+            {
+                self.held_back.entry(missing).or_default().push(cell);
+                continue;
+            }
+            let busy = chunks_within(cell, flow::CHANGES).any(|chunk| {
+                *busy_chunks.entry(chunk).or_insert_with(|| {
+                    self.light_scheduler.conflicts(chunk) || self.store.unlit_within(chunk, 1)
+                })
+            });
+            if busy {
+                self.flow.schedule(cell, FLOW_RETRY);
+                continue;
+            }
+            flow::tick(&mut self.store, &mut self.flow, cell);
+        }
+    }
+
+    /// Starts the water and lava flowing that a chunk just loaded lets flow: its own springs,
+    /// and whatever was waiting to run into it.
+    ///
+    /// * `pos`: The chunk.
+    fn wake_fluids(&mut self, pos: ChunkPos) {
+        let springs = self.store.chunk(pos).into_iter();
+        let springs = springs.flat_map(|chunk| chunk.waking_fluids());
+        for local in springs {
+            let cell = std::array::from_fn(|i| pos[i] * CHUNK_SIZE[i] + local[i] as i32);
+            self.flow.schedule(cell, 1);
+        }
+        for cell in self.held_back.remove(&pos).unwrap_or_default() {
+            self.flow.schedule(cell, 1);
+        }
+    }
+
+    /// One frame of upkeep: loads chunks around `focus` and unloads far ones, lights
+    /// them, starts meshing the ones that are ready, and collects finished meshes.
+    ///
+    /// * `focus`: The point to keep the world loaded around (the player), in blocks.
+    ///
+    /// Returns the mesh changes for the renderer: new meshes, and removals for chunks
+    /// that have gone (see [`MeshUpdate`]).
+    pub fn update(&mut self, focus: [f32; 3]) -> Vec<MeshUpdate> {
+        let eye = focus;
+        let focus = chunk_at(focus);
+        time_if_slow!("load chunks", 2.0, self.update_loaded_chunks(focus));
+        time_if_slow!("lighting", 2.0, self.update_lighting(focus));
+        let mut updates = time_if_slow!("cave culling", 2.0, self.update_reachable(eye));
+        updates.extend(self.update_meshes(focus));
+        updates
+    }
+
+    /// Runs the search for what the camera might see again, if the camera has moved
+    /// into another section or the world's visibility has changed since the last one.
+    ///
+    /// Culling is off while the camera is below the world or inside an opaque block:
+    /// then every loaded section in reach is wanted, so the world can be seen from
+    /// outside (Minecraft turns it off for a spectator inside a solid block:
+    /// `LevelRenderer.setupRender` sets `smartCull` false. Below the world it searches
+    /// up from the bottom layer instead; this shows everything, as asked for).
+    ///
+    /// * `eye`: The camera's position, in blocks.
+    ///
+    /// Returns removals for sections no longer wanted.
+    fn update_reachable(&mut self, eye: [f32; 3]) -> Vec<MeshUpdate> {
+        let camera = section_at(eye);
+        let epoch = self.store.visibility_epoch();
+        let see_all = sees_everything(&self.store, eye);
+        if !self.residency.search_due(camera, epoch, see_all) {
+            return Vec::new();
+        }
+        let reached = if see_all {
+            loaded_sections_around(&self.store, camera, LOAD_RADIUS)
         } else {
-            0
+            let store = &self.store;
+            visible_sections(camera, LOAD_RADIUS, |x, z| {
+                store.visibility([x, 0, z]).copied()
+            })
+        };
+        self.residency
+            .record_search(camera, epoch, see_all, &reached)
+    }
+
+    /// Keeps the square of chunks around the focus loaded: inserts chunks the workers
+    /// have finished generating (unlit; `update_lighting` lights them), asks for missing
+    /// ones nearest first, and unloads the ones beyond [`UNLOAD_RADIUS`].
+    ///
+    /// Generation happens on worker threads, so a chunk asked for this frame arrives in
+    /// a later one. At most [`MAX_INSERTS_PER_FRAME`] are inserted per call and
+    /// [`MAX_GEN_IN_FLIGHT`] generate at once. Only the chunk layer at y = 0 is loaded.
+    ///
+    /// * `focus`: The chunk to load around.
+    fn update_loaded_chunks(&mut self, focus: ChunkPos) {
+        let [fx, _, fz] = focus;
+        let in_range = |pos: ChunkPos| {
+            (pos[0] - fx).abs() <= UNLOAD_RADIUS && (pos[2] - fz).abs() <= UNLOAD_RADIUS
         };
 
-        let mut changed = relight_cell(self, world_pos, Channel::Block, block.emission());
-        changed.extend(relight_cell(self, world_pos, Channel::Sky, sky_emits));
-        changed.push(world_pos); // the block itself changed even if no light did
-
-        let mut affected: HashSet<ChunkPos> = HashSet::new();
-        for p in changed {
-            affected.extend(chunks_affected_by(p));
-        }
-        for p in affected {
-            if self.chunks.contains_key(&p) {
-                self.mark_dirty(p);
+        // Insert what's finished, unless the focus has moved away from it meanwhile.
+        for result in self.gen_scheduler.poll(MAX_INSERTS_PER_FRAME) {
+            if in_range(result.pos) && !self.store.contains(result.pos) {
+                self.insert(
+                    result.pos,
+                    result.chunk,
+                    Some(result.visibility),
+                    result.changes,
+                );
             }
         }
-        true
-    }
 
-    // ---- dirty tracking ----
-
-    /// Hands back every dirty chunk position and clears the set.
-    #[allow(dead_code)]
-    pub fn take_dirty(&mut self) -> Vec<ChunkPos> {
-        self.dirty.drain().collect()
-    }
-
-    /// Up to `limit` dirty chunks accepted by `include`, nearest to `near` first.
-    ///
-    /// Doesn't clear anything: call [`World::clear_dirty`] for each chunk that's
-    /// actually handled.
-    ///
-    /// * `near`: The chunk to measure distance from, usually the camera's.
-    /// * `limit`: The most positions to return.
-    /// * `include`: Called for each dirty chunk; those it rejects are skipped.
-    pub fn nearest_dirty(
-        &self,
-        near: ChunkPos,
-        limit: usize,
-        include: impl FnMut(ChunkPos) -> bool,
-    ) -> Vec<ChunkPos> {
-        nearest_in(&self.dirty, near, limit, include)
-    }
-
-    /// Marks a chunk's mesh as handled (or no longer wanted).
-    ///
-    /// * `pos`: The chunk to take off the dirty list.
-    pub fn clear_dirty(&mut self, pos: ChunkPos) {
-        self.dirty.remove(&pos);
-    }
-
-    /// How many chunks are waiting to be re-meshed.
-    #[allow(dead_code)]
-    pub fn dirty_count(&self) -> usize {
-        self.dirty.len()
-    }
-
-    // ---- unlit tracking ----
-
-    /// Up to `limit` chunks still waiting for a relight job, nearest to `near` first.
-    ///
-    /// * `near`: The chunk to measure distance from, usually the camera's.
-    /// * `limit`: The most positions to return.
-    pub fn nearest_unlit(&self, near: ChunkPos, limit: usize) -> Vec<ChunkPos> {
-        nearest_in(&self.unlit, near, limit, |_| true)
-    }
-
-    /// Marks a chunk's relight as handed off (or no longer wanted).
-    ///
-    /// * `pos`: The chunk to take off the unlit list.
-    pub fn clear_unlit(&mut self, pos: ChunkPos) {
-        self.unlit.remove(&pos);
-    }
-
-    /// True if any chunk still waiting for a relight is within `radius` chunks of
-    /// `pos` on every axis. A mesh reads light from the chunks around it, so it
-    /// shouldn't be built until they're lit.
-    ///
-    /// * `pos`: The chunk about to be meshed.
-    /// * `radius`: How many chunks out to look, on each axis.
-    pub fn unlit_within(&self, pos: ChunkPos, radius: i32) -> bool {
-        self.unlit
-            .iter()
-            .any(|p| (0..3).all(|i| (p[i] - pos[i]).abs() <= radius))
-    }
-
-    // ---- meshing input ----
-
-    /// A copy of this chunk plus a one-cell border of its neighbours, for a meshing job
-    /// to own. None if the chunk isn't loaded. Unloaded neighbours read as air and dark.
-    ///
-    /// Copies slab by slab from the 27 chunks involved, so it costs 27 lookups
-    /// rather than one per cell. Also copies each column's climate, the border
-    /// included: from the neighbour beside it, or this chunk's own edge column if that
-    /// neighbour isn't loaded (so colours don't jump at the edge of the world).
-    ///
-    /// * `pos`: The chunk to mesh.
-    pub fn mesh_input(&self, pos: ChunkPos) -> Option<MeshInput> {
-        self.chunks.get(&pos)?;
-
-        let mut input = MeshInput::new();
-        input.set_origin([
-            pos[0] * CHUNK_X as i32,
-            pos[1] * CHUNK_Y as i32,
-            pos[2] * CHUNK_Z as i32,
-        ]);
-        for dz in -1..=1 {
-            for dy in -1..=1 {
-                for dx in -1..=1 {
-                    let npos = [pos[0] + dx, pos[1] + dy, pos[2] + dz];
-                    let (Some(chunk), Some(light)) =
-                        (self.chunks.get(&npos), self.lights.get(&npos))
-                    else {
-                        continue;
-                    };
-
-                    let (x0, sx, nx) = overlap(dx, CHUNK_X);
-                    let (y0, sy, ny) = overlap(dy, CHUNK_Y);
-                    let (z0, sz, nz) = overlap(dz, CHUNK_Z);
-
-                    for k in 0..nz {
-                        for j in 0..ny {
-                            for i in 0..nx {
-                                let (lx, ly, lz) = (sx + i, sy + j, sz + k);
-                                let (px, py, pz) =
-                                    (x0 + i as isize, y0 + j as isize, z0 + k as isize);
-                                input.set(
-                                    px,
-                                    py,
-                                    pz,
-                                    chunk.get(lx, ly, lz).unwrap(),
-                                    light.get(lx, ly, lz).unwrap(),
-                                );
-                                input.set_sky(px, py, pz, light.get_sky(lx, ly, lz).unwrap());
-                            }
-                        }
-                    }
+        // Ask for what's missing, nearest first, skipping anything already on its way.
+        let mut missing: Vec<ChunkPos> = Vec::new();
+        for dz in -LOAD_RADIUS..=LOAD_RADIUS {
+            for dx in -LOAD_RADIUS..=LOAD_RADIUS {
+                let pos: ChunkPos = [fx + dx, 0, fz + dz];
+                if !self.store.contains(pos) && !self.gen_scheduler.is_in_flight(pos) {
+                    missing.push(pos);
                 }
             }
         }
+        missing.sort_by_key(|p| chunk_dist2(*p, focus));
 
-        let own = self.chunks.get(&pos)?;
-        for dz in -1..=CHUNK_Z as isize {
-            for dx in -1..=CHUNK_X as isize {
-                let world = [
-                    pos[0] * CHUNK_X as i32 + dx as i32,
-                    pos[1] * CHUNK_Y as i32,
-                    pos[2] * CHUNK_Z as i32 + dz as i32,
-                ];
-                let (npos, [lx, _, lz]) = split_world_pos(world);
-                let climate = match self.chunks.get(&npos) {
-                    Some(neighbour) => neighbour.climate(lx, lz),
-                    None => own.climate(
-                        dx.clamp(0, CHUNK_X as isize - 1) as usize,
-                        dz.clamp(0, CHUNK_Z as isize - 1) as usize,
-                    ),
-                };
-                input.set_climate(dx, dz, climate);
-            }
+        let room = MAX_GEN_IN_FLIGHT.saturating_sub(self.gen_scheduler.in_flight_count());
+        for pos in missing.into_iter().take(room) {
+            let changes = self.saves.changes(pos);
+            self.gen_scheduler.submit(pos, changes);
         }
-        Some(input)
-    }
 
-    // ---- lighting ----
-
-    /// Main thread: what a relight of `pos` needs, so a worker can own it. Clones the
-    /// handles to the 3x3 chunks around it (nine pointer copies, not nine chunk
-    /// copies). None if the chunk isn't loaded.
-    ///
-    /// * `pos`: The chunk to light.
-    pub fn light_job(&self, pos: ChunkPos) -> Option<LightJob> {
-        if !self.chunks.contains_key(&pos) {
-            return None;
+        let to_remove: Vec<ChunkPos> = self
+            .store
+            .chunk_positions()
+            .filter(|&pos| !in_range(pos))
+            .collect();
+        self.keep_changes(&to_remove);
+        for pos in to_remove {
+            self.store.remove_chunk(pos);
         }
-        let neighbours = std::array::from_fn(|i| {
-            let (dx, dz) = (i as i32 % 3 - 1, i as i32 / 3 - 1);
-            debug_assert_eq!(neighbour_index(dx, dz), i);
-            let npos = [pos[0] + dx, pos[1], pos[2] + dz];
-            Some(ChunkSnapshot {
-                blocks: Arc::clone(self.chunks.get(&npos)?),
-                light: Arc::clone(self.lights.get(&npos)?),
-            })
+        self.gen_scheduler.forget(|x, z| {
+            (x - fx).abs() <= UNLOAD_RADIUS + 1 && (z - fz).abs() <= UNLOAD_RADIUS + 1
         });
-        Some(LightJob { pos, neighbours })
     }
 
-    /// Main thread: stores a finished relight's new light and dirties every chunk whose
-    /// mesh read a changed cell. Chunks unloaded since the job started are skipped.
+    /// Applies finished relights, then starts new ones for unlit chunks, nearest first.
+    /// A relight is only started when no running one overlaps it: overlapping relights
+    /// would race, and the light they miss is never recomputed.
     ///
-    /// * `result`: The finished relight, from the light scheduler.
-    pub fn apply_light_result(&mut self, result: LightResult) {
-        for (pos, light) in result.lights {
-            if let Some(slot) = self.lights.get_mut(&pos) {
-                *slot = Arc::new(light);
-            }
+    /// Both halves share [`LIGHT_BUDGET`] of main-thread time per call, checked before
+    /// each step, so a frame takes on only as much as fits (one step can still overrun).
+    ///
+    /// * `focus`: The chunk to light nearest to first.
+    fn update_lighting(&mut self, focus: ChunkPos) {
+        let start = std::time::Instant::now();
+
+        while start.elapsed() < LIGHT_BUDGET {
+            let Some(result) = self.light_scheduler.poll(1).pop() else {
+                break; // nothing else has finished
+            };
+            self.store.apply_light_result(result);
         }
-        for pos in result.affected {
-            if self.chunks.contains_key(&pos) {
-                self.mark_dirty(pos);
+
+        for pos in self.store.nearest_unlit(focus, usize::MAX) {
+            if start.elapsed() >= LIGHT_BUDGET {
+                break;
             }
+            if self.light_scheduler.conflicts(pos) {
+                continue; // stays unlit; tried again next frame
+            }
+            self.store.clear_unlit(pos);
+            let Some(job) = self.store.light_job(pos) else {
+                continue; // unloaded since it was queued
+            };
+            self.light_scheduler.submit(job);
         }
     }
 
-    /// The whole relight, synchronously: the same three steps the game runs across
-    /// threads, back to back. For tests, and as a reference for the threaded path.
+    /// Starts meshing the sections that need it, nearest chunks first, and collects
+    /// finished meshes for the renderer.
     ///
-    /// * `pos`: The chunk to light.
+    /// A section needs meshing if it's dirty (something in it or one cell away changed) or
+    /// if the search has reached it and it isn't meshed yet. Only wanted sections are ever
+    /// meshed ([`Residency::to_mesh`]); a chunk whose dirty ones aren't is just marked clean. A chunk is only meshed once the light around it is in.
+    ///
+    /// Finished sections that have changed or been unloaded since the job started are
+    /// dropped (the version check); the rest of their chunk's are still used. A chunk that has been unloaded produces
+    /// removals for its sections, so the renderer frees their GPU buffers.
+    ///
+    /// * `focus`: The chunk to mesh nearest to first.
+    fn update_meshes(&mut self, focus: ChunkPos) -> Vec<MeshUpdate> {
+        let mut updates = Vec::new();
+
+        let available = MAX_IN_FLIGHT.saturating_sub(self.mesh_scheduler.in_flight_count());
+        let mut submitted = 0;
+        let mut candidates = self.store.nearest_dirty(focus, usize::MAX, |_| true);
+        candidates.extend(
+            self.residency
+                .needing_meshes()
+                .filter(|&p| self.store.dirty_sections(p) == 0),
+        );
+        candidates.sort_by_key(|&p| chunk_dist2(p, focus));
+
+        for pos in candidates {
+            let dirty = self.store.dirty_sections(pos);
+            if !self.store.contains(pos) {
+                self.store.clear_dirty(pos);
+                updates.extend(self.residency.unloaded(pos));
+                continue;
+            }
+
+            let sections = self.residency.to_mesh(pos, dirty);
+            if sections == 0 {
+                // Dirty, but none of it is wanted: its next mesh waits until it is.
+                self.store.clear_dirty(pos);
+                self.residency.submitted(pos, 0, dirty);
+                continue;
+            }
+
+            // Not ready: a chunk near this one is still waiting for, or having, its
+            // light computed. It's tried again next frame.
+            if self.store.unlit_within(pos, LIGHT_INTERACTION_RADIUS)
+                || self.light_scheduler.conflicts(pos)
+            {
+                continue;
+            }
+
+            if self.mesh_scheduler.is_in_flight(pos) {
+                continue;
+            }
+            if submitted >= available {
+                break;
+            }
+
+            self.store.clear_dirty(pos);
+            self.residency.submitted(pos, sections, dirty);
+
+            let versions = self.store.versions(pos).unwrap();
+            let mut input = self.store.mesh_input(pos, sections).unwrap();
+            input.set_time_of_year(self.plant_season);
+            self.mesh_scheduler.submit(MeshJob {
+                pos,
+                versions,
+                sections,
+                input,
+            });
+            submitted += 1;
+        }
+
+        for result in self.mesh_scheduler.poll(MAX_UPLOADS_PER_FRAME) {
+            let Some(versions) = self.store.versions(result.pos) else {
+                continue; // unloaded since the job started
+            };
+            // Sections that have changed since are dirty again, and get another job.
+            let mut meshes = result.meshes;
+            meshes.retain(|&(section, _)| versions[section] == result.versions[section]);
+            updates.extend(self.residency.finished(result.pos, meshes));
+        }
+
+        updates
+    }
+
+    /// A world for tests: no generated chunks, just these.
     #[cfg(test)]
-    pub fn relight_after_insert(&mut self, pos: ChunkPos) {
-        self.unlit.remove(&pos);
-        let Some(job) = self.light_job(pos) else {
-            return;
-        };
-        let result = crate::world::light_scheduler::run_light_job(job);
-        self.apply_light_result(result);
+    pub(crate) fn with_chunks(chunks: impl IntoIterator<Item = (ChunkPos, chunk::Chunk)>) -> Self {
+        let mut world = Self::empty(42, None);
+        for (pos, chunk) in chunks {
+            world.store.insert_chunk(pos, chunk);
+        }
+        world
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::world::light::MAX_LIGHT;
+    use crate::world::chunk::Chunk;
 
-    // ---- helpers ----
+    const LOAD_SIDE: i32 = 2 * LOAD_RADIUS + 1;
 
-    fn world_with_chunk_at_origin() -> World {
-        let mut w = World::new();
-        w.chunks.insert([0, 0, 0], Arc::new(Chunk::new()));
-        w
+    /// A point in the middle of a chunk's column, for `update`.
+    fn over(chunk: ChunkPos) -> [f32; 3] {
+        [
+            (chunk[0] * CHUNK_X as i32) as f32 + 8.0,
+            200.0,
+            (chunk[2] * CHUNK_Z as i32) as f32 + 8.0,
+        ]
     }
 
-    /// Chunks inserted and left dark: lighting tests set light by hand.
-    fn world_with(chunks: &[ChunkPos]) -> World {
-        let mut w = World::new();
-        for &p in chunks {
-            w.insert_chunk(p, Chunk::new()); // all air
-        }
-        w
-    }
-
-    fn lamp_chunk() -> Chunk {
-        let mut c = Chunk::new();
-        c.set(15, 5, 5, BlockId::Lamp); // last cell of chunk 0
-        c
-    }
-
-    fn load(w: &mut World, pos: ChunkPos, chunk: Chunk) {
-        w.insert_chunk(pos, chunk);
-        w.relight_after_insert(pos);
-    }
-
-    /// The original relight, running the flood fill directly on the World.
-    /// The oracle for the region version.
-    fn relight_reference(w: &mut World, pos: ChunkPos) {
-        let origin = [
-            pos[0] * CHUNK_X as i32,
-            pos[1] * CHUNK_Y as i32,
-            pos[2] * CHUNK_Z as i32,
-        ];
-        let max = [CHUNK_X as i32, CHUNK_Y as i32, CHUNK_Z as i32];
-        let mut seeds: Vec<[i32; 3]> = Vec::new();
-
-        let mut emitters: Vec<([i32; 3], u8)> = Vec::new();
-        if let Some(chunk) = w.chunks.get(&pos) {
-            for z in 0..CHUNK_Z {
-                for y in 0..CHUNK_Y {
-                    for x in 0..CHUNK_X {
-                        let level = chunk.get(x, y, z).map_or(0, |b| b.emission());
-                        if level > 0 {
-                            emitters.push((
-                                [
-                                    origin[0] + x as i32,
-                                    origin[1] + y as i32,
-                                    origin[2] + z as i32,
-                                ],
-                                level,
-                            ));
-                        }
-                    }
-                }
+    /// Runs frames until chunk loading has caught up around `focus`: nothing
+    /// generating, nothing missing and nothing left to unload. Generation is on worker
+    /// threads, so this waits for them (with a generous timeout so a bug fails rather
+    /// than hangs).
+    fn settle(world: &mut World, focus: ChunkPos) {
+        let start = std::time::Instant::now();
+        loop {
+            world.update_loaded_chunks(focus);
+            let [cx, _, cz] = focus;
+            let all_in = (-LOAD_RADIUS..=LOAD_RADIUS).all(|dz| {
+                (-LOAD_RADIUS..=LOAD_RADIUS).all(|dx| world.store.contains([cx + dx, 0, cz + dz]))
+            });
+            if all_in && world.gen_scheduler.in_flight_count() == 0 {
+                // One more frame, so anything now out of range is unloaded.
+                world.update_loaded_chunks(focus);
+                return;
             }
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(120),
+                "chunk loading never settled"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        for (p, level) in emitters {
-            w.set_block_light(p, level);
-            seeds.push(p);
-        }
-        for dir in DIRS {
-            for z in 0..CHUNK_Z as i32 {
-                for y in 0..CHUNK_Y as i32 {
-                    for x in 0..CHUNK_X as i32 {
-                        let local = [x, y, z];
-                        let on_edge = (0..3).all(|a| match dir[a] {
-                            1 => local[a] == max[a] - 1,
-                            -1 => local[a] == 0,
-                            _ => true,
-                        });
-                        if !on_edge {
-                            continue;
-                        }
-                        let outside = [
-                            origin[0] + x + dir[0],
-                            origin[1] + y + dir[1],
-                            origin[2] + z + dir[2],
-                        ];
-                        if w.block_light(outside) > 1 {
-                            seeds.push(outside);
-                        }
-                    }
-                }
-            }
-        }
-        spread(w, &seeds);
     }
 
-    /// The original per-cell mesh input. The oracle for the slab copy.
-    fn mesh_input_reference(w: &World, pos: ChunkPos) -> MeshInput {
-        let origin = [
-            pos[0] * CHUNK_X as i32,
-            pos[1] * CHUNK_Y as i32,
-            pos[2] * CHUNK_Z as i32,
-        ];
-        let mut input = MeshInput::new();
-        for z in -1..=CHUNK_Z as isize {
-            for y in -1..=CHUNK_Y as isize {
-                for x in -1..=CHUNK_X as isize {
-                    let p = [
-                        origin[0] + x as i32,
-                        origin[1] + y as i32,
-                        origin[2] + z as i32,
-                    ];
-                    let (cp, [lx, ly, lz]) = split_world_pos(p);
-                    let block = w
-                        .chunks
-                        .get(&cp)
-                        .and_then(|c| c.get(lx, ly, lz))
-                        .unwrap_or(BlockId::Air);
-                    input.set(x, y, z, block, w.block_light(p));
-                }
-            }
-        }
-        input
+    fn loaded(world: &World) -> usize {
+        world.store.chunk_positions().count()
     }
-
-    // ---- coordinates and editing ----
 
     #[test]
-    fn split_handles_negative_coordinates() {
-        assert_eq!(split_world_pos([0, 0, 0]), ([0, 0, 0], [0, 0, 0]));
-        assert_eq!(split_world_pos([15, 0, 0]), ([0, 0, 0], [15, 0, 0]));
-        assert_eq!(split_world_pos([16, 0, 0]), ([1, 0, 0], [0, 0, 0]));
-        assert_eq!(split_world_pos([-1, 0, 0]), ([-1, 0, 0], [15, 0, 0]));
-        assert_eq!(split_world_pos([-16, 0, 0]), ([-1, 0, 0], [0, 0, 0]));
+    fn a_new_plant_season_remeshes_flowers_once() {
+        let flower = worldgen::plants::Plant::ALL
+            .iter()
+            .map(|&p| BlockId::Plant(p))
+            .find(|b| b.seasonal())
+            .unwrap();
+        let mut chunk = Chunk::new();
+        chunk.set(4, 130, 4, flower);
+        let mut world = World::with_chunks([([0, 0, 0], chunk)]);
+        world.store.take_dirty();
+
+        world.set_plant_season(world.plant_season);
+        assert_eq!(world.store.dirty_count(), 0, "the same day changes nothing");
+        world.set_plant_season(0.1);
+        assert_eq!(world.store.dirty_count(), 1);
+        world.store.take_dirty();
+        world.set_plant_season(0.1);
+        assert_eq!(world.store.dirty_count(), 0);
+    }
+
+    /// A world of one chunk of flat stone at the origin, y 0 to 49.
+    fn flat() -> World {
+        let mut chunk = Chunk::new();
+        for z in 0..CHUNK_Z {
+            for y in 0..50 {
+                for x in 0..CHUNK_X {
+                    chunk.set(x, y, z, BlockId::Stone);
+                }
+            }
+        }
+        World::with_chunks([([0, 0, 0], chunk)])
+    }
+
+    /// Runs lighting, the search and meshing (no chunk loading) until nothing is left
+    /// to do, for a camera at `eye`.
+    fn mesh_everything(world: &mut World, eye: [f32; 3]) {
+        let start = std::time::Instant::now();
+        loop {
+            world.update_lighting(chunk_at(eye));
+            world.update_reachable(eye);
+            world.update_meshes(chunk_at(eye));
+            let idle = world.light_scheduler.in_flight_count() == 0
+                && world.mesh_scheduler.in_flight_count() == 0
+                && world.store.nearest_unlit(chunk_at(eye), 1).is_empty()
+                && world.store.dirty_count() == 0
+                && world.residency.needing_meshes().next().is_none();
+            if idle {
+                return;
+            }
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(60),
+                "meshing never settled"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    /// The sections drawn, sorted.
+    fn drawn(world: &World) -> Vec<SectionPos> {
+        let mut drawn: Vec<SectionPos> = world.drawn_sections().collect();
+        drawn.sort();
+        drawn
+    }
+
+    // ---- flowing water ----
+
+    /// Runs lighting and game ticks until no water or lava has anywhere left to go that's
+    /// loaded.
+    fn run_fluids(world: &mut World) {
+        let start = std::time::Instant::now();
+        while start.elapsed().as_secs() < 20 {
+            world.update_lighting([0, 0, 0]);
+            let lit = world.light_scheduler.in_flight_count() == 0
+                && world.store.nearest_unlit([0, 0, 0], 1).is_empty();
+            if !lit {
+                // Relights run on worker threads, and water waits for them.
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                continue;
+            }
+            world.tick_fluids();
+            if world.flow.len() == 0 {
+                return;
+            }
+        }
+        panic!("still flowing");
+    }
+
+    /// A chunk of nothing but a stone floor at y 49.
+    fn floor() -> Chunk {
+        let mut chunk = Chunk::new();
+        for z in 0..CHUNK_Z {
+            for x in 0..CHUNK_X {
+                chunk.set(x, 49, z, BlockId::Stone);
+            }
+        }
+        chunk
+    }
+
+    /// The 3x3 chunks round the origin.
+    fn around_origin() -> impl Iterator<Item = ChunkPos> {
+        (-1..=1).flat_map(|x| (-1..=1).map(move |z| [x, 0, z]))
+    }
+
+    #[test]
+    fn water_put_in_the_world_flows_and_dries_up_when_taken_out() {
+        let mut world = World::with_chunks(around_origin().map(|pos| (pos, floor())));
+        run_fluids(&mut world);
+        let spring = [8, 50, 8];
+        world
+            .set_block(spring, BlockId::Water(Fluid::Salt))
+            .unwrap();
+        world.store.take_dirty();
+        run_fluids(&mut world);
+        let beside = [10, 50, 8];
         assert_eq!(
-            split_world_pos([-17, -1, -1]),
-            ([-2, -1, -1], [CHUNK_X - 1, CHUNK_Y - 1, CHUNK_Z - 1])
+            world.block(beside),
+            Some(BlockId::FlowingWater(Fluid::Salt, 6))
         );
-        assert_eq!(
-            split_world_pos([0, CHUNK_Y as i32, 0]),
-            ([0, 1, 0], [0, 0, 0])
-        );
+        assert_eq!(world.fluid(beside), None, "only still water can be held");
+        assert!(world.store.dirty_count() > 0, "it's meshed again");
+        world.set_block(spring, BlockId::Air).unwrap();
+        run_fluids(&mut world);
+        assert_eq!(world.block(beside), Some(BlockId::Air));
     }
 
     #[test]
-    fn set_block_changes_block_and_marks_chunk_dirty() {
-        let mut w = world_with_chunk_at_origin();
-        assert!(w.set_block([3, 4, 5], BlockId::Stone));
-        assert_eq!(
-            w.chunk([0, 0, 0]).unwrap().get(3, 4, 5),
-            Some(BlockId::Stone)
-        );
-        assert!(w.dirty.contains(&[0, 0, 0]));
+    fn breaking_a_dam_lets_the_water_out() {
+        let mut world = flat();
+        world.set_block([8, 49, 8], BlockId::Air).unwrap();
+        world
+            .set_block([8, 49, 8], BlockId::Water(Fluid::Fresh))
+            .unwrap();
+        world.set_block([9, 49, 8], BlockId::Air).unwrap();
+        run_fluids(&mut world);
+        let flowing = Some(BlockId::FlowingWater(Fluid::Fresh, 7));
+        assert_eq!(world.block([9, 49, 8]), flowing);
     }
 
     #[test]
-    fn set_block_in_unloaded_chunk_is_rejected() {
-        let mut w = world_with_chunk_at_origin();
-        assert!(!w.set_block([100, 0, 0], BlockId::Stone));
-        assert!(w.dirty.is_empty());
-    }
-
-    #[test]
-    fn unchanged_block_does_not_dirty_chunk() {
-        let mut w = world_with_chunk_at_origin();
-        w.set_block([1, 1, 1], BlockId::Air); // already air
-        assert!(w.dirty.is_empty());
-    }
-
-    // ---- test terrain ----
-
-    #[test]
-    fn the_test_terrains_border_lamp_is_on_the_surface() {
-        let c = test_chunk(0, [0, 0, 0]);
-        let lamps: Vec<usize> = (0..CHUNK_Y)
-            .filter(|&y| c.get(15, y, 8) == Some(BlockId::Lamp))
-            .collect();
-        assert_eq!(lamps.len(), 1);
-        assert_eq!(c.get(15, lamps[0] - 1, 8), Some(BlockId::Grass));
-    }
-
-    // ---- the world as a light grid ----
-
-    #[test]
-    fn unloaded_space_is_opaque_and_dark() {
-        let w = world_with(&[[0, 0, 0]]);
-        assert!(w.is_opaque([16, 0, 0]));
-        assert_eq!(w.block_light([16, 0, 0]), 0);
-        assert!(!w.is_opaque([0, 0, 0]));
-    }
-
-    #[test]
-    fn light_round_trips_across_negative_world_positions() {
-        let mut w = world_with(&[[-1, 0, 0]]);
-        w.set_block_light([-1, 0, 0], 7); // local x = 15 of chunk -1
-        assert_eq!(w.block_light([-1, 0, 0]), 7);
-        assert_eq!(w.block_light([-2, 0, 0]), 0);
-    }
-
-    #[test]
-    fn spread_crosses_a_chunk_border_in_both_directions() {
-        let mut w = world_with(&[[0, 0, 0], [1, 0, 0]]);
-        w.set_block_light([15, 5, 5], MAX_LIGHT); // last cell of chunk 0
-        spread(&mut w, &[[15, 5, 5]]);
-        assert_eq!(w.block_light([14, 5, 5]), 14); // inside chunk 0
-        assert_eq!(w.block_light([16, 5, 5]), 14); // first cell of chunk 1
-        assert_eq!(w.block_light([29, 5, 5]), 1); // 14 blocks in
-    }
-
-    #[test]
-    fn spread_stops_at_the_edge_of_loaded_space() {
-        let mut w = world_with(&[[0, 0, 0]]);
-        w.set_block_light([15, 5, 5], MAX_LIGHT);
-        spread(&mut w, &[[15, 5, 5]]); // no chunk 1: must not panic
-        assert_eq!(w.block_light([16, 5, 5]), 0);
-    }
-
-    #[test]
-    fn a_lamp_does_not_light_through_the_chunk_below_it_if_that_chunk_is_solid() {
-        let mut w = world_with(&[[0, 0, 0]]);
-        w.insert_chunk([0, -1, 0], Chunk::filled(BlockId::Stone));
-        w.set_block_light([4, 0, 4], MAX_LIGHT);
-        spread(&mut w, &[[4, 0, 4]]);
-        assert_eq!(w.block_light([4, -1, 4]), 0);
-    }
-
-    // ---- relight on insert ----
-
-    #[test]
-    fn light_crosses_the_border_whichever_chunk_arrives_first() {
-        for lamp_first in [true, false] {
-            let mut w = World::new();
-            if lamp_first {
-                load(&mut w, [0, 0, 0], lamp_chunk());
-                load(&mut w, [1, 0, 0], Chunk::new());
-            } else {
-                load(&mut w, [1, 0, 0], Chunk::new());
-                load(&mut w, [0, 0, 0], lamp_chunk());
+    fn water_waits_at_the_edge_of_the_loaded_world_and_goes_on_when_it_loads() {
+        let others = around_origin().filter(|&pos| pos != [1, 0, 0]);
+        let mut world = World::with_chunks(others.map(|pos| (pos, floor())));
+        world
+            .set_block([14, 50, 8], BlockId::Water(Fluid::Fresh))
+            .unwrap();
+        run_fluids(&mut world);
+        assert_eq!(world.block([15, 50, 8]), Some(BlockId::Air));
+        let load = |world: &mut World| {
+            let changes = world.saves.changes([1, 0, 0]);
+            let mut chunk = floor();
+            if let Some(changes) = &changes {
+                chunk.restore(changes);
             }
-            assert_eq!(w.block_light([15, 5, 5]), 15, "lamp_first={lamp_first}");
-            assert_eq!(w.block_light([14, 5, 5]), 14, "lamp_first={lamp_first}");
-            assert_eq!(w.block_light([16, 5, 5]), 14, "lamp_first={lamp_first}");
-            assert_eq!(w.block_light([29, 5, 5]), 1, "lamp_first={lamp_first}");
-        }
-    }
-
-    #[test]
-    fn a_lone_lamp_chunk_lights_itself_without_neighbours() {
-        let mut w = World::new();
-        load(&mut w, [0, 0, 0], lamp_chunk());
-        assert_eq!(w.block_light([10, 5, 5]), 10);
-        assert_eq!(w.block_light([16, 5, 5]), 0); // unloaded
-    }
-
-    #[test]
-    fn solid_neighbour_blocks_pulled_light() {
-        let mut w = World::new();
-        load(&mut w, [0, 0, 0], lamp_chunk());
-        load(&mut w, [1, 0, 0], Chunk::filled(BlockId::Stone));
-        assert_eq!(w.block_light([16, 5, 5]), 0);
-    }
-
-    #[test]
-    fn region_relight_matches_the_world_relight() {
-        let build = |reference: bool| {
-            let mut w = World::new();
-            // A 3x2x3 block of generated terrain, so faces, edges and corners are exercised,
-            // plus a far chunk with no neighbours at all.
-            let mut positions: Vec<ChunkPos> = Vec::new();
-            for z in -1..=1 {
-                for y in 0..=1 {
-                    for x in -1..=1 {
-                        positions.push([x, y, z]);
-                    }
-                }
-            }
-            positions.push([5, 0, 5]);
-            for p in positions {
-                w.insert_chunk(p, test_chunk(0, p));
-                if reference {
-                    relight_reference(&mut w, p);
-                } else {
-                    w.relight_after_insert(p);
-                }
-            }
-            w
+            world.insert([1, 0, 0], chunk, None, changes);
         };
-        let (a, b) = (build(true), build(false));
-        // The whole height: the lamps sit on the surface, around y = 64.
-        for x in -16..32 {
-            for y in 0..2 * CHUNK_Y as i32 {
-                for z in -16..32 {
-                    assert_eq!(
-                        a.block_light([x, y, z]),
-                        b.block_light([x, y, z]),
-                        "({x},{y},{z})"
-                    );
-                }
-            }
+        load(&mut world);
+        run_fluids(&mut world);
+        let over = Some(BlockId::FlowingWater(Fluid::Fresh, 5));
+        assert_eq!(world.block([17, 50, 8]), over);
+        // Unloaded and loaded again, it's there already, and has nothing more to do.
+        world.keep_changes(&[[1, 0, 0]]);
+        world.store.remove_chunk([1, 0, 0]);
+        run_fluids(&mut world);
+        load(&mut world);
+        assert_eq!(world.block([17, 50, 8]), over);
+        assert_eq!(world.flow.len(), 0);
+    }
+
+    #[test]
+    fn a_world_comes_back_from_disk_as_it_was_left() {
+        let folder = save::tests::Folder::new("world");
+        let open = |at: [f32; 3]| World::new(42, at, Some(folder.0.clone()));
+        let mut world = open([0.0; 3]);
+        let top = world.top_block_y(8, 8).unwrap() + 20;
+        world.set_block([8, top, 8], BlockId::Stone).unwrap();
+        let water = [8, top + 1, 8];
+        world
+            .set_block(water, BlockId::Water(Fluid::Fresh))
+            .unwrap();
+        // It's about to run off the stone, and is saved before it has.
+        let waiting = world.flow.len();
+        assert!(waiting > 0);
+        world.save();
+        drop(world); // waits for the files
+
+        let mut world = open([0.0; 3]);
+        assert_eq!(world.block([8, top, 8]), Some(BlockId::Stone));
+        assert_eq!(world.block(water), Some(BlockId::Water(Fluid::Fresh)));
+        assert_eq!(world.flow.len(), waiting, "still about to run");
+        // A change to a chunk that was changed before adds to what's saved.
+        world.remove_block([8, top, 8]).unwrap();
+        world.save();
+        drop(world);
+        let world = open([0.0; 3]);
+        assert_eq!(world.block([8, top, 8]), Some(BlockId::Air));
+        assert_eq!(world.block(water), Some(BlockId::Water(Fluid::Fresh)));
+    }
+
+    #[test]
+    fn springs_flow_when_their_chunk_loads() {
+        let mut world = flat();
+        let mut chunk = Chunk::filled(BlockId::Stone);
+        chunk.set(7, 60, 7, BlockId::Water(Fluid::Fresh));
+        chunk.set(8, 60, 7, BlockId::Air);
+        let asleep = chunk.clone();
+        chunk.wake_fluid(7, 60, 7);
+        for (chunk, flows) in [(asleep, false), (chunk, true)] {
+            world.store.insert_chunk([0, 0, 0], chunk);
+            world.wake_fluids([0, 0, 0]);
+            run_fluids(&mut world);
+            let wet = world.block([8, 60, 7]) != Some(BlockId::Air);
+            assert_eq!(wet, flows);
         }
-        for x in 80..96 {
-            for z in 80..96 {
-                assert_eq!(
-                    a.block_light([x, 5, z]),
-                    b.block_light([x, 5, z]),
-                    "far ({x},5,{z})"
+    }
+
+    /// How long flowing water takes as the world round the origin loads. Run it with
+    /// `cargo test --release flowing_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement"]
+    fn flowing_cost() {
+        let mut world = World::new(42, [0.0; 3], None);
+        let (mut worst, mut total, mut most) = (0.0f64, 0.0, 0);
+        let start = std::time::Instant::now();
+        while start.elapsed().as_secs() < 60 {
+            world.update([0.0, 140.0, 0.0]);
+            let tick = std::time::Instant::now();
+            world.tick_fluids();
+            let took = tick.elapsed().as_secs_f64() * 1e3;
+            (worst, total) = (worst.max(took), total + took);
+            most = most.max(world.flow.len());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let flowing = |pos| {
+            let chunk = world.store.chunk(pos).unwrap();
+            let cells = (0..CHUNK_X * CHUNK_Y * CHUNK_Z).filter(|i| {
+                let (x, y, z) = (i % 16, i / 16 % CHUNK_Y, i / 16 / CHUNK_Y);
+                let liquid = chunk.get(x, y, z).and_then(BlockId::liquid);
+                liquid.is_some_and(|l| !l.is_still())
+            });
+            (cells.count(), pos)
+        };
+        let mut cells: Vec<_> = world.store.chunk_positions().map(flowing).collect();
+        cells.sort();
+        let all: usize = cells.iter().map(|(n, _)| n).sum();
+        println!(
+            "{} chunks, {all} flowing cells, most queued {most}, left {}, waiting {}; \
+             {total:.0} ms in all, worst tick {worst:.2} ms; fullest {:?}",
+            cells.len(),
+            world.flow.len(),
+            world.held_back.values().map(Vec::len).sum::<usize>(),
+            cells.iter().rev().take(5).collect::<Vec<_>>()
+        );
+    }
+
+    /// How long the world round the origin takes to load at 60 frames a second, the first time
+    /// and again from what was saved, with the chunks cached and without. Run it with
+    /// `cargo test --release loading_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement"]
+    fn loading_cost() {
+        use std::time::{Duration, Instant};
+        let folder = save::tests::Folder::new("loading");
+        let frame = Duration::from_secs_f64(1.0 / 60.0);
+        for visit in ["first visit", "from a save", "from a save, nothing cached"] {
+            if visit.ends_with("nothing cached") {
+                std::fs::remove_dir_all(folder.0.join("cache")).unwrap();
+            }
+            let start = Instant::now();
+            let mut world = World::new(42, [0.0, 140.0, 0.0], Some(folder.0.clone()));
+            let all = (2 * LOAD_RADIUS as usize + 1).pow(2);
+            let (mut loaded, mut worst, mut busy) = (None, 0.0f64, 0.0);
+            let mut flowing = 0.0;
+            let mut frames = 0;
+            let quiet = |stats: WorldStats| {
+                stats.loaded >= all
+                    && stats.generating + stats.lighting + stats.meshing + stats.flowing == 0
+            };
+            let mut still = 0;
+            let (mut lit, mut drawn) = (None, 0.0);
+            while still < 30 && start.elapsed().as_secs() < 120 {
+                let began = Instant::now();
+                world.update([0.0, 140.0, 0.0]);
+                if frames % 3 == 0 {
+                    let tick = Instant::now();
+                    world.tick_fluids();
+                    flowing += tick.elapsed().as_secs_f64();
+                }
+                let took = began.elapsed();
+                (worst, busy) = (worst.max(took.as_secs_f64()), busy + took.as_secs_f64());
+                frames += 1;
+                let stats = world.stats();
+                let now = start.elapsed().as_secs_f64();
+                if loaded.is_none() && stats.loaded >= all {
+                    loaded = Some(now);
+                }
+                if lit.is_none() && loaded.is_some() && stats.lighting + stats.meshing == 0 {
+                    lit = Some(now);
+                }
+                if stats.meshing > 0 {
+                    drawn = now;
+                }
+                still = if quiet(stats) { still + 1 } else { 0 };
+                std::thread::sleep(frame.saturating_sub(took));
+            }
+            let saving = Instant::now();
+            world.save();
+            let saving = saving.elapsed().as_secs_f64() * 1e3;
+            let cells: usize = world
+                .store
+                .changed_chunks()
+                .filter_map(|pos| world.store.changes(pos, Vec::new()))
+                .map(|changes| changes.cells.len())
+                .sum();
+            drop(world);
+            let size: u64 = std::fs::read_dir(&folder.0)
+                .unwrap()
+                .map(|file| file.unwrap().metadata().unwrap())
+                .filter(|about| about.is_file())
+                .map(|about| about.len())
+                .sum();
+            println!(
+                "{visit}: all chunks in after {loaded:.1?} s, first lit and meshed {lit:.1?}, last \
+                 mesh {drawn:.1} s; main thread {busy:.2} s in all ({flowing:.2} flowing), worst \
+                 frame {:.1} ms; saving took {saving:.2} ms: {cells} cells, {} KiB",
+                worst * 1e3,
+                size / 1024
+            );
+        }
+    }
+
+    #[test]
+    fn an_edit_dirties_every_section_whose_mesh_it_changes() {
+        // Real ground, with water put in and blocks dug out all over it, and a lamp: each time,
+        // the sections left clean must mesh the same as before.
+        use crate::meshing::{ALL_SECTIONS, mesh_sections, sections_in};
+        let generator = worldgen::fill::ChunkGenerator::new(42);
+        let near = around_origin().map(|pos| {
+            let terrain = generator.generate(pos[0] + 5, pos[2] - 12);
+            (pos, chunk_from_terrain(&terrain))
+        });
+        let mut world = World::with_chunks(near);
+        for pos in around_origin() {
+            world.store.relight_after_insert(pos);
+        }
+        world.store.take_dirty();
+        let meshes = |world: &World| {
+            let input = world.store.mesh_input([0, 0, 0], ALL_SECTIONS).unwrap();
+            mesh_sections(&input, ALL_SECTIONS)
+                .into_iter()
+                .map(|(_, mesh)| {
+                    let bytes = |data: &crate::meshing::mesh::MeshData| {
+                        bytemuck::cast_slice::<_, u8>(&data.vertices).to_vec()
+                    };
+                    (bytes(&mesh.opaque), bytes(&mesh.translucent))
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut before = meshes(&world);
+        let mut changed = 0;
+        let blocks = [
+            BlockId::Air,
+            BlockId::Stone,
+            BlockId::Water(Fluid::Fresh),
+            BlockId::FlowingWater(Fluid::Fresh, 3),
+            BlockId::Lava,
+        ];
+        for i in 0..60 {
+            // Edges of the chunk and of its sections more often than not, near the surface.
+            let (x, z) = ([0, 15, 7, 16, -1][i % 5], [15, 3, 0, 8][i % 4]);
+            let top = world.top_block_y(x, z).unwrap();
+            let section_edge = (top + 8) / 16 * 16;
+            let y = [top, top + 1, section_edge, section_edge - 1, top - 1][i / 5 % 5];
+            world.store.set_block([x, y, z], blocks[i / 3 % 5]);
+            let dirty = world.store.dirty_sections([0, 0, 0]);
+            world.store.take_dirty();
+            let after = meshes(&world);
+            for section in sections_in(ALL_SECTIONS & !dirty) {
+                assert!(
+                    before[section] == after[section],
+                    "edit {i} at {:?} changed section {section}, not dirty ({dirty:#b})",
+                    [x, y, z]
                 );
             }
+            changed += (0..before.len()).filter(|&s| before[s] != after[s]).count();
+            before = after;
         }
-    }
-
-    // ---- dirtying ----
-
-    #[test]
-    fn inserting_a_chunk_dirties_loaded_neighbours_including_diagonals() {
-        let mut w = World::new();
-        w.insert_chunk([0, 0, 0], Chunk::new());
-        w.insert_chunk([5, 5, 5], Chunk::new()); // far away: must stay clean
-        w.take_dirty();
-
-        w.insert_chunk([1, 1, 1], Chunk::new()); // touches [0,0,0] at a corner only
-        let dirty: HashSet<_> = w.take_dirty().into_iter().collect();
-        assert!(dirty.contains(&[0, 0, 0]));
-        assert!(dirty.contains(&[1, 1, 1]));
-        assert!(!dirty.contains(&[5, 5, 5]));
+        assert!(changed > 30, "only {changed} sections changed in all");
     }
 
     #[test]
-    fn editing_a_border_block_dirties_the_chunk_on_the_other_side() {
-        let mut w = World::new();
-        w.insert_chunk([0, 0, 0], Chunk::new());
-        w.insert_chunk([1, 0, 0], Chunk::new());
-        w.take_dirty();
-
-        w.set_block([15, 3, 3], BlockId::Stone); // last cell of chunk 0
-        let dirty: HashSet<_> = w.take_dirty().into_iter().collect();
-        assert!(dirty.contains(&[0, 0, 0]));
-        assert!(dirty.contains(&[1, 0, 0]));
-
-        w.set_block([7, 3, 3], BlockId::Stone); // interior: only its own chunk
-        assert_eq!(w.take_dirty(), vec![[0, 0, 0]]);
+    fn a_copy_of_one_section_meshes_as_the_whole_chunk_does() {
+        use crate::meshing::{ALL_SECTIONS, mesh_sections, sections_in};
+        let generator = worldgen::fill::ChunkGenerator::new(42);
+        let mut world = World::with_chunks(
+            around_origin()
+                .map(|pos| (pos, chunk_from_terrain(&generator.generate(pos[0], pos[2])))),
+        );
+        world.store.relight_after_insert([0, 0, 0]);
+        let whole = world.store.mesh_input([0, 0, 0], ALL_SECTIONS).unwrap();
+        let mut drawn = 0;
+        for section in sections_in(ALL_SECTIONS) {
+            let part = world.store.mesh_input([0, 0, 0], 1 << section).unwrap();
+            let (ours, theirs) = (
+                mesh_sections(&part, 1 << section).remove(0).1,
+                mesh_sections(&whole, 1 << section).remove(0).1,
+            );
+            for (a, b) in [
+                (&ours.opaque, &theirs.opaque),
+                (&ours.translucent, &theirs.translucent),
+            ] {
+                let bytes = bytemuck::cast_slice::<_, u8>;
+                assert!(
+                    bytes(&a.vertices) == bytes(&b.vertices),
+                    "section {section}"
+                );
+                drawn += a.vertices.len();
+            }
+        }
+        assert!(drawn > 0);
     }
 
     #[test]
-    fn removing_a_chunk_dirties_it_and_its_neighbours() {
-        let mut w = World::new();
-        w.insert_chunk([0, 0, 0], Chunk::new());
-        w.insert_chunk([1, 0, 0], Chunk::new());
-        w.take_dirty();
-
-        w.remove_chunk([0, 0, 0]);
-        let dirty: HashSet<_> = w.take_dirty().into_iter().collect();
-        assert!(dirty.contains(&[0, 0, 0])); // so the renderer drops its mesh
-        assert!(dirty.contains(&[1, 0, 0])); // so its border faces are redrawn
-        assert!(w.version([0, 0, 0]).is_none());
-    }
-
-    #[test]
-    fn light_arriving_from_a_neighbour_dirties_the_receiving_chunk_and_the_lit_one() {
-        let mut w = World::new();
-        load(&mut w, [0, 0, 0], lamp_chunk());
-        load(&mut w, [1, 0, 0], Chunk::new());
-        let dirty: HashSet<_> = w.take_dirty().into_iter().collect();
-        assert!(dirty.contains(&[0, 0, 0]));
-        assert!(dirty.contains(&[1, 0, 0]));
-    }
-
-    // ---- mesh input ----
-
-    #[test]
-    fn mesh_input_sees_neighbours_blocks_and_light() {
-        let mut w = World::new();
-        let mut left = Chunk::new();
-        left.set(15, 3, 3, BlockId::Stone); // world (-1, 3, 3)
-        left.set(15, 8, 8, BlockId::Lamp); // world (-1, 8, 8)
-        load(&mut w, [-1, 0, 0], left);
-        load(&mut w, [0, 0, 0], Chunk::new());
-
-        let i = w.mesh_input([0, 0, 0]).unwrap();
-        assert_eq!(i.block(-1, 3, 3), BlockId::Stone);
-        assert_eq!(i.light(-1, 8, 8), 15);
-        assert_eq!(i.light(0, 8, 8), 14);
-        assert_eq!(i.block(16, 3, 3), BlockId::Air); // chunk 1 isn't loaded
-        assert_eq!(i.light(16, 3, 3), 0);
-    }
-
-    #[test]
-    fn mesh_input_carries_climates_from_neighbours_or_the_edge() {
-        use worldgen::surface::ColumnClimate;
-        let at = |t: f32| ColumnClimate {
-            temperature: t,
-            rainfall: 200.0,
-            rain_variance: 0.0,
+    fn a_change_while_meshing_only_throws_away_its_own_section() {
+        let eye = [8.0, 70.0, 8.0];
+        let mut world = flat();
+        // A tower up through sections 3 and 4.
+        for y in 50..75 {
+            world.set_block([8, y, 8], BlockId::Stone).unwrap();
+        }
+        mesh_everything(&mut world, eye);
+        // Both sections change, and a job for them is made.
+        let pos = [0, 0, 0];
+        world.store.set_block([4, 55, 4], BlockId::Stone);
+        world.store.set_block([4, 72, 4], BlockId::Stone);
+        let dirty = world.store.dirty_sections(pos);
+        let sections = world.residency.to_mesh(pos, dirty);
+        assert_eq!(sections, 1 << 3 | 1 << 4);
+        world.store.clear_dirty(pos);
+        world.residency.submitted(pos, sections, dirty);
+        let job = MeshJob {
+            pos,
+            versions: world.store.versions(pos).unwrap(),
+            sections,
+            input: world.store.mesh_input(pos, sections).unwrap(),
         };
-        let mut w = World::new();
-        let mut middle = Chunk::new();
-        middle.set_climate(0, 5, at(1.0));
-        middle.set_climate(15, 5, at(2.0));
-        let mut west = Chunk::new();
-        west.set_climate(15, 5, at(-7.0));
-        w.insert_chunk([0, 0, 0], middle);
-        w.insert_chunk([-1, 0, 0], west);
+        // The lower one changes again before it's done. (A change in the upper one would cast
+        // a shadow on the lower.)
+        world.store.set_block([5, 52, 5], BlockId::Stone);
+        world.mesh_scheduler.submit(job);
+        let mut updates = Vec::new();
+        while updates.is_empty() {
+            updates = world.update_meshes(pos);
+        }
+        let sections: Vec<_> = updates.iter().map(|u| u.pos).collect();
+        assert!(sections.contains(&[0, 4, 0]), "{sections:?}");
+        assert!(!sections.contains(&[0, 3, 0]), "{sections:?}");
+    }
 
-        let i = w.mesh_input([0, 0, 0]).unwrap();
-        assert_eq!(i.climate(0, 5), at(1.0));
-        assert_eq!(
-            i.climate(-1, 5),
-            at(-7.0),
-            "from the loaded chunk to the west"
-        );
-        assert_eq!(
-            i.climate(16, 5),
-            at(2.0),
-            "no chunk to the east: its own edge"
-        );
+    /// What meshing again after one block changes costs: the copy made on the main thread, and
+    /// the worker's share. Run it with
+    /// `cargo test --release remeshing_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement"]
+    fn remeshing_cost() {
+        let generator = worldgen::fill::ChunkGenerator::new(42);
+        let near = (0..9).map(|i| (i % 3 - 1, i / 3 - 1));
+        let world = World::with_chunks(near.map(|(x, z)| {
+            let chunk = terrain::chunk_from_terrain(&generator.generate(x, z));
+            ([x, 0, z], chunk)
+        }));
+        let time = |sections: crate::meshing::SectionMask| {
+            let (mut copying, mut meshing) = (0.0, 0.0);
+            for _ in 0..50 {
+                let start = std::time::Instant::now();
+                let input = world.store.mesh_input([0, 0, 0], sections).unwrap();
+                copying += start.elapsed().as_secs_f64() * 1e3 / 50.0;
+                let start = std::time::Instant::now();
+                std::hint::black_box(crate::meshing::mesh_sections(&input, sections));
+                meshing += start.elapsed().as_secs_f64() * 1e3 / 50.0;
+            }
+            println!("{sections:#b}: copying {copying:.3} ms, meshing {meshing:.3} ms");
+        };
+        time(crate::meshing::ALL_SECTIONS);
+        time(1 << 7);
+    }
+
+    // ---- cave culling ----
+
+    #[test]
+    fn section_at_floors_each_axis() {
+        assert_eq!(section_at([-0.5, 31.9, 16.0]), [-1, 1, 1]);
+        assert_eq!(section_at([3.0, -2.0, 3.0]), [0, -1, 0]);
     }
 
     #[test]
-    fn generated_chunks_keep_worldgens_climate() {
-        let generator = ChunkGenerator::new(42);
-        let terrain = generator.generate_proto(2, -3);
-        let chunk = chunk_from_terrain(&terrain);
-        assert_eq!(chunk.climate(4, 11), terrain.climate(4, 11));
-    }
-
-    #[test]
-    fn mesh_input_for_an_unloaded_chunk_is_none() {
-        assert!(World::new().mesh_input([5, 5, 5]).is_none());
-    }
-
-    #[test]
-    fn slab_copy_matches_the_per_cell_reference_everywhere() {
-        let mut w = World::new();
-        for z in -1..=1 {
-            for y in -1..=1 {
-                for x in -1..=1 {
-                    load(&mut w, [x, y, z], test_chunk(0, [x, y, z]));
+    fn a_sealed_cave_is_only_meshed_once_it_is_dug_into() {
+        // Flat stone to y 49, with a sealed cave in section 1.
+        let mut world = flat();
+        for z in 4..12 {
+            for y in 20..28 {
+                for x in 4..12 {
+                    world.set_block([x, y, z], BlockId::Air).unwrap();
                 }
             }
         }
-        load(&mut w, [5, 0, 5], test_chunk(0, [5, 0, 5])); // no neighbours
+        let eye = [8.0, 70.0, 8.0]; // section 4, over the ground
+        mesh_everything(&mut world, eye);
+        // Only the ground's top shows: its faces are in section 3 (y 48 to 63).
+        assert_eq!(drawn(&world), vec![[0, 3, 0]]);
 
-        for pos in [[0, 0, 0], [-1, -1, -1], [1, 1, 1], [5, 0, 5]] {
-            let fast = w.mesh_input(pos).unwrap();
-            let slow = mesh_input_reference(&w, pos);
-            assert_eq!(
-                fast.origin(),
-                [
-                    pos[0] * CHUNK_X as i32,
-                    pos[1] * CHUNK_Y as i32,
-                    pos[2] * CHUNK_Z as i32
-                ]
-            );
-            for z in -1..=CHUNK_Z as isize {
-                for y in -1..=CHUNK_Y as isize {
-                    for x in -1..=CHUNK_X as isize {
-                        assert_eq!(
-                            fast.block(x, y, z),
-                            slow.block(x, y, z),
-                            "{pos:?} block ({x},{y},{z})"
-                        );
-                        assert_eq!(
-                            fast.light(x, y, z),
-                            slow.light(x, y, z),
-                            "{pos:?} light ({x},{y},{z})"
-                        );
+        // A shaft from the surface down into the cave opens it to the camera.
+        for y in 27..50 {
+            world.set_block([8, y, 8], BlockId::Air).unwrap();
+        }
+        mesh_everything(&mut world, eye);
+        assert_eq!(drawn(&world), vec![[0, 1, 0], [0, 2, 0], [0, 3, 0]]);
+    }
+
+    #[test]
+    fn standing_in_a_sealed_cave_shows_the_cave() {
+        let mut world = flat();
+        for z in 4..12 {
+            for y in 20..28 {
+                for x in 4..12 {
+                    world.set_block([x, y, z], BlockId::Air).unwrap();
+                }
+            }
+        }
+        mesh_everything(&mut world, [8.0, 22.0, 8.0]);
+        // The cave's own section, and the ones around it (whose faces could show).
+        let drawn = drawn(&world);
+        assert!(drawn.contains(&[0, 1, 0]));
+        assert!(!drawn.contains(&[0, 3, 0]), "the surface is out of sight");
+    }
+
+    #[test]
+    fn below_the_world_or_inside_rock_everything_is_drawn() {
+        let sealed = || {
+            let mut world = flat();
+            for z in 4..12 {
+                for y in 20..28 {
+                    for x in 4..12 {
+                        world.set_block([x, y, z], BlockId::Air).unwrap();
                     }
                 }
             }
+            world
+        };
+        let everything = vec![[0, 0, 0], [0, 1, 0], [0, 2, 0], [0, 3, 0]];
+        // Under the world.
+        let mut world = sealed();
+        mesh_everything(&mut world, [8.0, -20.0, 8.0]);
+        assert_eq!(drawn(&world), everything);
+        // Inside the rock, between the cave and the surface.
+        let mut world = sealed();
+        mesh_everything(&mut world, [8.5, 40.5, 8.5]);
+        assert_eq!(drawn(&world), everything);
+        // Back up in the air, culling is on again: the cave goes once the camera has
+        // moved on far enough.
+        for step in 0..=crate::world::residency::KEEP_MOVES {
+            mesh_everything(&mut world, [8.0, 70.0 + 16.0 * step as f32, 8.0]);
         }
+        assert_eq!(drawn(&world), vec![[0, 3, 0]]);
     }
 
-    // ---- versions ----
+    // ---- reading and editing ----
 
     #[test]
-    fn every_change_gives_a_chunk_a_new_version() {
-        let mut w = World::new();
-        w.insert_chunk([0, 0, 0], Chunk::new());
-        let inserted = w.version([0, 0, 0]).unwrap();
-
-        w.set_block([3, 3, 3], BlockId::Stone);
-        let edited = w.version([0, 0, 0]).unwrap();
-        assert!(edited > inserted, "an edit makes in-flight meshes stale");
-
-        w.set_block([3, 3, 3], BlockId::Stone); // no change
-        assert_eq!(w.version([0, 0, 0]), Some(edited), "a no-op edit doesn't");
-    }
-
-    #[test]
-    fn versions_are_unique_across_chunks() {
-        let mut w = World::new();
-        w.insert_chunk([0, 0, 0], Chunk::new());
-        w.insert_chunk([9, 0, 0], Chunk::new());
-        assert_ne!(w.version([0, 0, 0]), w.version([9, 0, 0]));
-    }
-
-    #[test]
-    fn removing_an_unloaded_chunk_does_nothing() {
-        let mut w = World::new();
-        w.remove_chunk([0, 0, 0]);
-        assert_eq!(w.dirty_count(), 0);
-    }
-
-    // ---- unlit tracking ----
-
-    #[test]
-    fn a_new_chunk_is_unlit_until_cleared_or_removed() {
-        let mut w = world_with(&[[0, 0, 0], [3, 0, 0]]);
-        assert_eq!(w.nearest_unlit([0, 0, 0], 10), vec![[0, 0, 0], [3, 0, 0]]);
-
-        w.clear_unlit([0, 0, 0]);
-        w.remove_chunk([3, 0, 0]);
-        assert!(w.nearest_unlit([0, 0, 0], 10).is_empty());
-    }
-
-    #[test]
-    fn unlit_within_checks_every_axis() {
-        let w = world_with(&[[2, 0, 0]]);
-        assert!(w.unlit_within([0, 0, 0], 2));
-        assert!(!w.unlit_within([0, 0, 0], 1));
-        assert!(!w.unlit_within([0, 0, 5], 2), "near on x, far on z");
-    }
-
-    // ---- nearest_in ----
-
-    #[test]
-    fn nearest_in_returns_the_closest_first_up_to_the_limit() {
-        let set: HashSet<ChunkPos> =
-            [[5, 0, 0], [1, 0, 0], [0, 0, 3], [-2, 0, 0], [9, 9, 9]].into();
+    fn chunk_at_floors_negative_positions() {
+        // `as i32` alone would truncate -0.5 to chunk 0; it belongs to chunk -1.
         assert_eq!(
-            nearest_in(&set, [0, 0, 0], 3, |_| true),
-            vec![[1, 0, 0], [-2, 0, 0], [0, 0, 3]]
-        );
-        assert_eq!(nearest_in(&set, [0, 0, 0], 99, |_| true).len(), 5);
-        assert!(nearest_in(&set, [0, 0, 0], 0, |_| true).is_empty());
-    }
-
-    #[test]
-    fn nearest_in_breaks_ties_by_position_and_skips_rejected_chunks() {
-        let set: HashSet<ChunkPos> = [[1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1]].into();
-        // All four are at distance 1: the order is by position, not HashSet order.
-        assert_eq!(
-            nearest_in(&set, [0, 0, 0], 4, |_| true),
-            vec![[-1, 0, 0], [0, 0, -1], [0, 0, 1], [1, 0, 0]]
+            chunk_at([-0.5, 100.0, -(CHUNK_Z as f32) - 0.5]),
+            [-1, 0, -2]
         );
         assert_eq!(
-            nearest_in(&set, [0, 0, 0], 4, |p| p[0] == 0),
-            vec![[0, 0, -1], [0, 0, 1]]
+            chunk_at([CHUNK_X as f32, 100.0, 0.0]),
+            [1, 0, 0],
+            "a chunk's lower edge is inside it"
         );
     }
 
     #[test]
-    fn overlap_covers_one_border_layer_or_the_whole_chunk() {
-        assert_eq!(overlap(-1, 16), (-1, 15, 1));
-        assert_eq!(overlap(0, 16), (0, 0, 16));
-        assert_eq!(overlap(1, 16), (16, 0, 1));
-    }
-
-    // ---- light through edits ----
-
-    #[test]
-    fn placing_and_breaking_a_lamp_lights_and_darkens_its_surroundings() {
-        let mut w = World::new();
-        load(&mut w, [0, 0, 0], Chunk::new());
-        w.set_block([8, 50, 8], BlockId::Lamp);
-        assert_eq!(w.block_light([8, 50, 8]), MAX_LIGHT);
-        assert_eq!(w.block_light([11, 50, 8]), MAX_LIGHT - 3);
-
-        w.set_block([8, 50, 8], BlockId::Air);
-        assert_eq!(w.block_light([11, 50, 8]), 0);
-    }
-
-    #[test]
-    fn an_edit_dirties_chunks_its_light_reaches_even_from_the_interior() {
-        let mut w = World::new();
-        load(&mut w, [0, 0, 0], Chunk::new());
-        load(&mut w, [1, 0, 0], Chunk::new());
-        w.take_dirty();
-
-        // Six blocks from the border: the block itself is interior, but its light
-        // spills into chunk 1, whose mesh reads it.
-        w.set_block([10, 50, 8], BlockId::Lamp);
-        assert_eq!(w.block_light([16, 50, 8]), MAX_LIGHT - 6);
-        let dirty: HashSet<_> = w.take_dirty().into_iter().collect();
-        assert!(dirty.contains(&[1, 0, 0]));
-    }
-
-    #[test]
-    fn an_open_chunk_has_full_sky_light_to_the_bottom() {
-        let mut w = World::new();
-        load(&mut w, [0, 0, 0], Chunk::new());
-        assert_eq!(w.sky_light([5, 0, 5]), MAX_LIGHT);
-    }
-
-    #[test]
-    fn a_block_at_the_top_of_the_world_shades_the_column_under_it() {
-        let mut w = World::new();
-        load(&mut w, [0, 0, 0], Chunk::new());
-        let top = CHUNK_Y as i32 - 1;
-        w.set_block([5, top, 5], BlockId::Stone);
+    fn set_block_edits_and_reports_unloaded_space() {
+        let mut w = flat();
+        assert_eq!(w.set_block([3, 49, 3], BlockId::DIRT), Ok(()));
+        assert_eq!(w.block([3, 49, 3]), Some(BlockId::DIRT));
         assert_eq!(
-            w.sky_light([5, 0, 5]),
-            MAX_LIGHT - 1,
-            "lit from the side now"
+            w.set_block([100, 49, 3], BlockId::DIRT),
+            Err(EditError::NotLoaded)
         );
+        assert_eq!(w.block([100, 49, 3]), None);
+        assert!(w.is_loaded([15, 0, 15]) && !w.is_loaded([16, 0, 15]));
+    }
 
-        w.set_block([5, top, 5], BlockId::Air);
+    #[test]
+    fn a_plant_in_water_holds_the_water_until_replaced() {
+        let mut w = flat();
+        let at = [3, 50, 3];
+        w.set_block(at, BlockId::TallGrass).unwrap();
+        assert_eq!(w.fluid(at), None);
+        assert_eq!(w.set_fluid(at, Some(Fluid::Salt)), Ok(()));
+        assert_eq!(w.block(at), Some(BlockId::TallGrass), "the plant stays");
+        assert_eq!(w.fluid(at), Some(Fluid::Salt));
+        w.set_block(at, BlockId::Pinecone).unwrap();
+        assert_eq!(w.fluid(at), None, "set_block replaces the whole cell");
+    }
+
+    #[test]
+    fn removing_a_waterlogged_block_leaves_its_water() {
+        let mut w = flat();
+        let at = [3, 50, 3];
+        w.set_block(at, BlockId::TallGrass).unwrap();
+        w.set_fluid(at, Some(Fluid::Fresh)).unwrap();
+        assert_eq!(w.remove_block(at), Ok(()));
+        assert_eq!(w.block(at), Some(BlockId::Water(Fluid::Fresh)));
+        // A block holding no water leaves air.
+        assert_eq!(w.remove_block([3, 49, 3]), Ok(()));
+        assert_eq!(w.block([3, 49, 3]), Some(BlockId::Air));
+        assert_eq!(w.remove_block([100, 49, 3]), Err(EditError::NotLoaded));
+    }
+
+    #[test]
+    fn breaking_either_half_of_a_tall_plant_takes_both() {
+        use worldgen::plants::{Half, TallPlant};
+        let lower = BlockId::TallPlant(TallPlant::Lilac, Half::Lower);
+        let upper = BlockId::TallPlant(TallPlant::Lilac, Half::Upper);
+        let mut w = flat();
+        for (broken, other) in [([3, 50, 3], [3, 51, 3]), ([3, 51, 3], [3, 50, 3])] {
+            w.set_block([3, 50, 3], lower).unwrap();
+            w.set_block([3, 51, 3], upper).unwrap();
+            assert_eq!(w.remove_block(broken), Ok(()));
+            assert_eq!(w.block(broken), Some(BlockId::Air));
+            assert_eq!(
+                w.block(other),
+                Some(BlockId::Air),
+                "its other half goes too"
+            );
+        }
+        // A half that's held water leaves it.
+        w.set_block([3, 50, 3], lower).unwrap();
+        w.set_block([3, 51, 3], upper).unwrap();
+        w.set_fluid([3, 50, 3], Some(Fluid::Fresh)).unwrap();
+        w.remove_block([3, 51, 3]).unwrap();
+        assert_eq!(w.block([3, 50, 3]), Some(BlockId::Water(Fluid::Fresh)));
+    }
+
+    #[test]
+    fn replacing_half_a_tall_plant_leaves_other_blocks_alone() {
+        use worldgen::plants::{Half, TallPlant};
+        let mut w = flat();
+        // An upper half with no lower half under it: replacing it touches the stone below.
+        w.set_block([3, 50, 3], BlockId::TallPlant(TallPlant::Rose, Half::Upper))
+            .unwrap();
+        w.set_block([3, 50, 3], BlockId::DIRT).unwrap();
+        assert_eq!(w.block([3, 49, 3]), Some(BlockId::Stone));
+        // Nor does a lower half whose upper half is some other plant's.
+        w.set_block([5, 50, 5], BlockId::TallPlant(TallPlant::Rose, Half::Lower))
+            .unwrap();
+        w.set_block(
+            [5, 51, 5],
+            BlockId::TallPlant(TallPlant::Lilac, Half::Upper),
+        )
+        .unwrap();
+        w.remove_block([5, 50, 5]).unwrap();
         assert_eq!(
-            w.sky_light([5, 0, 5]),
-            MAX_LIGHT,
-            "and full again once it's gone"
+            w.block([5, 51, 5]),
+            Some(BlockId::TallPlant(TallPlant::Lilac, Half::Upper))
         );
-    }
-
-    // ---- relight jobs ----
-
-    #[test]
-    fn a_relight_never_touches_the_chunks_above_or_below() {
-        // The region is one chunk high, so storing it must leave other layers alone.
-        let mut w = World::new();
-        load(&mut w, [0, 1, 0], lamp_chunk());
-        let before = w.block_light([14, CHUNK_Y as i32 + 5, 5]);
-        assert_eq!(before, MAX_LIGHT - 1);
-
-        load(&mut w, [0, 0, 0], Chunk::new());
-        assert_eq!(w.block_light([14, CHUNK_Y as i32 + 5, 5]), before);
-    }
-
-    #[test]
-    fn a_result_for_a_chunk_unloaded_meanwhile_is_applied_without_trouble() {
-        let mut w = World::new();
-        w.insert_chunk([0, 0, 0], lamp_chunk());
-        w.insert_chunk([1, 0, 0], Chunk::new());
-        let result = crate::world::light_scheduler::run_light_job(w.light_job([0, 0, 0]).unwrap());
-
-        w.remove_chunk([1, 0, 0]);
-        w.take_dirty();
-        w.apply_light_result(result);
-        assert_eq!(w.block_light([14, 5, 5]), MAX_LIGHT - 1);
-        assert!(!w.contains([1, 0, 0]), "not brought back by its light");
-        assert!(
-            !w.take_dirty().contains(&[1, 0, 0]),
-            "not re-added by the result"
+        // Setting a half to itself changes nothing.
+        w.set_block([7, 50, 7], BlockId::TallPlant(TallPlant::Rose, Half::Lower))
+            .unwrap();
+        w.set_block([7, 51, 7], BlockId::TallPlant(TallPlant::Rose, Half::Upper))
+            .unwrap();
+        w.set_block([7, 50, 7], BlockId::TallPlant(TallPlant::Rose, Half::Lower))
+            .unwrap();
+        assert_eq!(
+            w.block([7, 51, 7]),
+            Some(BlockId::TallPlant(TallPlant::Rose, Half::Upper))
         );
     }
 
     #[test]
-    fn starting_a_relight_shares_the_chunks_instead_of_copying_them() {
-        let mut w = World::new();
-        w.insert_chunk([0, 0, 0], Chunk::new());
-        let job = w.light_job([0, 0, 0]).unwrap();
-        let held = job.neighbours[neighbour_index(0, 0)].as_ref().unwrap();
-        assert!(Arc::ptr_eq(&held.blocks, &w.chunks[&[0, 0, 0]]));
-        assert!(Arc::ptr_eq(&held.light, &w.lights[&[0, 0, 0]]));
-        assert!(
-            job.neighbours[neighbour_index(1, 0)].is_none(),
+    fn water_goes_into_air_but_not_into_stone() {
+        let mut w = flat();
+        assert_eq!(w.set_fluid([3, 60, 3], Some(Fluid::Spring)), Ok(()));
+        assert_eq!(w.block([3, 60, 3]), Some(BlockId::Water(Fluid::Spring)));
+        assert_eq!(
+            w.set_fluid([3, 10, 3], Some(Fluid::Fresh)),
+            Err(EditError::CantHoldFluid)
+        );
+        assert_eq!(w.block([3, 10, 3]), Some(BlockId::Stone));
+        assert_eq!(
+            w.set_fluid([100, 60, 3], Some(Fluid::Fresh)),
+            Err(EditError::NotLoaded)
+        );
+        assert_eq!(w.fluid([100, 60, 3]), None);
+    }
+
+    #[test]
+    fn top_block_y_finds_the_highest_block_that_isnt_air() {
+        let mut w = flat();
+        assert_eq!(w.top_block_y(4, 4), Some(49));
+        w.set_block([4, 60, 4], BlockId::Water(Fluid::Fresh))
+            .unwrap();
+        assert_eq!(w.top_block_y(4, 4), Some(60), "water counts");
+        assert_eq!(w.top_block_y(40, 4), None, "not loaded");
+    }
+
+    #[test]
+    fn blocks_in_radius_is_a_sphere_of_loaded_blocks() {
+        let w = flat();
+        let around: Vec<_> = w.blocks_in_radius([5, 49, 5], 1).collect();
+        assert_eq!(around.len(), 7, "the centre and its six neighbours");
+        assert!(around.contains(&([5, 50, 5], BlockId::Air)));
+        assert!(around.contains(&([5, 48, 5], BlockId::Stone)));
+        // A radius-2 sphere has 33 cells; at the chunk's edge only the loaded ones come.
+        assert_eq!(w.blocks_in_radius([8, 49, 8], 2).count(), 33);
+        assert!(w.blocks_in_radius([15, 49, 8], 2).count() < 33);
+    }
+
+    #[test]
+    fn climate_comes_from_the_column() {
+        let w = flat();
+        assert_eq!(w.climate_at(3, 3), Some(ColumnClimate::MILD));
+        assert_eq!(w.climate_at(-1, 3), None);
+    }
+
+    #[test]
+    fn forest_type_is_the_same_across_a_chunk_and_needs_no_loading() {
+        let w = flat();
+        // Columns 0 and 15 share chunk 0; the generator is asked by chunk, not column.
+        assert_eq!(w.forest_type_at(0, 0), w.forest_type_at(15, 15));
+        let generator = w.gen_scheduler.generator();
+        assert_eq!(
+            w.forest_type_at(-1, 40),
+            generator.forest_type(-1, 2),
             "not loaded"
         );
     }
 
     #[test]
-    fn editing_a_chunk_a_job_holds_leaves_the_jobs_copy_alone() {
-        let mut w = World::new();
-        w.insert_chunk([0, 0, 0], Chunk::new());
-        let job = w.light_job([0, 0, 0]).unwrap();
+    fn stats_count_loaded_chunks_and_waiting_meshes() {
+        let mut w = flat();
+        let stats = w.stats();
+        assert_eq!(stats.loaded, 1);
+        assert_eq!((stats.generating, stats.lighting, stats.meshing), (0, 0, 0));
 
-        w.set_block([3, 3, 3], BlockId::Stone);
-        let held = job.neighbours[neighbour_index(0, 0)].as_ref().unwrap();
-        assert_eq!(
-            held.blocks.get(3, 3, 3),
-            Some(BlockId::Air),
-            "the job still sees air"
+        w.store.take_dirty();
+        w.set_block([3, 49, 3], BlockId::DIRT).unwrap();
+        assert!(w.stats().waiting_to_mesh >= 1, "an edit queues a remesh");
+    }
+
+    #[test]
+    fn a_ray_straight_down_hits_the_top_face() {
+        let w = flat();
+        let hit = w.raycast([8.5, 52.5, 8.5], [0.0, -1.0, 0.0], 6.0).unwrap();
+        assert_eq!((hit.block, hit.normal), ([8, 49, 8], [0, 1, 0]));
+        assert!(
+            w.raycast([8.5, 60.5, 8.5], [0.0, -1.0, 0.0], 6.0).is_none(),
+            "out of reach"
         );
-        assert_eq!(
-            w.block([3, 3, 3]),
-            Some(BlockId::Stone),
-            "the world has the edit"
+    }
+
+    #[test]
+    fn a_ray_passes_through_water_to_what_is_under_it() {
+        let mut w = flat();
+        for y in 50..=52 {
+            w.set_block([8, y, 8], BlockId::Water(Fluid::Fresh))
+                .unwrap();
+        }
+        let hit = w.raycast([8.5, 53.5, 8.5], [0.0, -1.0, 0.0], 6.0).unwrap();
+        assert_eq!(hit.block, [8, 49, 8], "the seabed, not the water");
+        // A plant standing in water is hit.
+        w.set_block([8, 50, 8], BlockId::TallGrass).unwrap();
+        w.set_fluid([8, 50, 8], Some(Fluid::Fresh)).unwrap();
+        let hit = w.raycast([8.5, 53.5, 8.5], [0.0, -1.0, 0.0], 6.0).unwrap();
+        assert_eq!(hit.block, [8, 50, 8]);
+    }
+
+    // ---- chunk loading ----
+
+    #[test]
+    fn the_first_frame_asks_for_the_nearest_chunks() {
+        let mut w = World::new(42, [0.0; 3], None); // only [0, 0, 0] is loaded
+        w.update_loaded_chunks([0, 0, 0]);
+        // Nothing arrives in the same frame: generation is on worker threads.
+        assert_eq!(loaded(&w), 1);
+        assert_eq!(w.gen_scheduler.in_flight_count(), MAX_GEN_IN_FLIGHT);
+        for pos in [[1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1]] {
+            assert!(
+                w.gen_scheduler.is_in_flight(pos),
+                "neighbour {pos:?} asked for first"
+            );
+        }
+        assert!(
+            !w.gen_scheduler.is_in_flight([LOAD_RADIUS, 0, 0]),
+            "far chunks wait their turn"
+        );
+        assert!(!w.gen_scheduler.is_in_flight([0, 0, 0]), "already loaded");
+    }
+
+    #[test]
+    fn finished_chunks_are_inserted_a_few_per_frame() {
+        let mut w = World::new(42, [0.0; 3], None);
+        w.update_loaded_chunks([0, 0, 0]);
+        // Give the workers time to finish everything they were given.
+        let start = std::time::Instant::now();
+        while w.gen_scheduler.in_flight_count() > 0 {
+            w.update_loaded_chunks([0, 0, 0]);
+            assert!(start.elapsed() < std::time::Duration::from_secs(60));
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(loaded(&w) > 1, "finished chunks get inserted");
+        assert!(w.store.contains([1, 0, 0]));
+    }
+
+    #[test]
+    fn loads_a_square_around_the_focus() {
+        let mut w = World::new(42, [0.0; 3], None);
+        settle(&mut w, [0, 0, 0]);
+        assert_eq!(loaded(&w), (LOAD_SIDE * LOAD_SIDE) as usize);
+        assert!(
+            w.store.contains([LOAD_RADIUS, 0, -LOAD_RADIUS]),
+            "corners are in"
+        );
+        assert!(!w.store.contains([LOAD_RADIUS + 1, 0, 0]));
+    }
+
+    #[test]
+    fn far_chunks_are_unloaded() {
+        let mut w = World::new(42, [0.0; 3], None);
+        settle(&mut w, [0, 0, 0]);
+        // Far enough that even the nearest old column (x = LOAD_RADIUS) is beyond the
+        // unload radius, so only the new square is left.
+        let far = [LOAD_RADIUS + UNLOAD_RADIUS + 1, 0, 0];
+        settle(&mut w, far);
+        assert!(!w.store.contains([0, 0, 0]));
+        assert!(
+            !w.store.contains([LOAD_RADIUS, 0, 0]),
+            "the nearest old column is gone too"
+        );
+        assert_eq!(loaded(&w), (LOAD_SIDE * LOAD_SIDE) as usize);
+    }
+
+    #[test]
+    fn chunks_just_outside_the_load_radius_stay_loaded() {
+        let mut w = World::new(42, [0.0; 3], None);
+        settle(&mut w, [0, 0, 0]);
+        settle(&mut w, [1, 0, 0]);
+        // The x = -LOAD_RADIUS column is now one past the load radius, but inside
+        // the unload radius: still loaded, next to the newly loaded square.
+        assert!(w.store.contains([-LOAD_RADIUS, 0, 0]));
+        assert_eq!(loaded(&w), ((LOAD_SIDE + 1) * LOAD_SIDE) as usize);
+    }
+
+    #[test]
+    fn update_takes_a_point_in_blocks() {
+        // The same as settling around its chunk: a smoke test that update runs.
+        let mut w = World::new(42, [0.0; 3], None);
+        w.update(over([3, 0, -2]));
+        assert!(
+            w.gen_scheduler.is_in_flight([3, 0, -2]),
+            "loading starts around its chunk"
         );
     }
-
-    #[test]
-    fn a_relight_only_replaces_the_light_of_chunks_it_changed() {
-        let mut w = World::new();
-        w.insert_chunk([0, 0, 0], Chunk::filled(BlockId::Stone)); // nothing to light
-        w.insert_chunk([5, 0, 0], Chunk::new()); // out of reach
-        let before = Arc::clone(&w.lights[&[5, 0, 0]]);
-        w.relight_after_insert([0, 0, 0]);
-        assert!(Arc::ptr_eq(&before, &w.lights[&[5, 0, 0]]));
-    }
-
-    // ---- generation ----
-
-    #[test]
-    fn every_terrain_block_maps_to_the_block_of_the_same_name() {
-        use worldgen::fill::TerrainBlock as T;
-        let all = [
-            T::Air,
-            T::Stone,
-            T::Dirt,
-            T::Grass,
-            T::Sand,
-            T::Gravel,
-            T::Water,
-            T::Snow,
-            T::Ice,
-        ];
-        for t in all {
-            assert_eq!(format!("{t:?}"), format!("{:?}", block_from_terrain(t)));
-        }
-    }
-
-    #[test]
-    fn generated_chunk_copies_worldgen_exactly() {
-        let generator = ChunkGenerator::new(42);
-        let terrain = generator.generate(2, -3);
-        let chunk = generate_chunk(&generator, [2, 0, -3]);
-        for z in 0..CHUNK_Z {
-            for y in 0..CHUNK_Y {
-                for x in 0..CHUNK_X {
-                    assert_eq!(
-                        chunk.get(x, y, z),
-                        Some(block_from_terrain(terrain.get(x, y, z)))
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn chunks_off_the_y0_layer_are_empty() {
-        let generator = ChunkGenerator::new(42);
-        let chunk = generate_chunk(&generator, [0, 1, 0]);
-        assert_eq!(chunk.get(5, 5, 5), Some(BlockId::Air));
-    }
-
-    #[test]
-    fn generation_is_deterministic() {
-        let generator = ChunkGenerator::new(42);
-        let a = generate_chunk(&generator, [3, 0, -2]);
-        let b = generate_chunk(&ChunkGenerator::new(42), [3, 0, -2]);
-        for z in 0..CHUNK_Z {
-            for y in 0..CHUNK_Y {
-                for x in 0..CHUNK_X {
-                    assert_eq!(a.get(x, y, z), b.get(x, y, z), "({x}, {y}, {z})");
-                }
-            }
-        }
-    }
-}
-#[test]
-fn sea_level_lands_at_engine_y_127() {
-    // Every column whose ground is below the sea has water up to local y 126 (TFC y
-    // 62) and air at 127 (TFC y 63, sea level). Caves can open air anywhere on land, so
-    // only the sea's columns are checked.
-    let generator = ChunkGenerator::new(42);
-    let mut checked = 0;
-    for (cx, cz) in [(0, 0), (-20, 13), (40, -7), (-10, 0)] {
-        let terrain = generator.generate_proto(cx, cz);
-        let chunk = generate_chunk(&generator, [cx, 0, cz]);
-        for z in 0..CHUNK_Z {
-            for x in 0..CHUNK_X {
-                if terrain.height(x, z) < 62 {
-                    let at = format!("chunk ({cx}, {cz}) column ({x}, {z})");
-                    assert_eq!(chunk.get(x, 126, z), Some(BlockId::Water), "{at}");
-                    assert_eq!(chunk.get(x, 127, z), Some(BlockId::Air), "{at}");
-                    checked += 1;
-                }
-            }
-        }
-    }
-    assert!(
-        checked > 0,
-        "none of these chunks reach the sea: pick others"
-    );
 }

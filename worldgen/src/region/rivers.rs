@@ -199,11 +199,13 @@ pub fn place_lake_near(region: &mut Region, edge: &RiverEdge, offset_x: i32, off
     let gx = (edge.source.x + 0.3 * offset_x as f64) as i32;
     let gz = (edge.source.z + 0.3 * offset_z as f64) as i32;
 
-    if let Some(p) = region.at_mut(gx, gz) {
-        if p.is_land() && p.distance_to_ocean >= 3 && p.distance_to_edge >= 3 {
-            p.lake = true;
-            p.rainfall += 0.09 * (500.0 - p.rainfall);
-        }
+    if let Some(p) = region.at_mut(gx, gz)
+        && p.is_land()
+        && p.distance_to_ocean >= 3
+        && p.distance_to_edge >= 3
+    {
+        p.lake = true;
+        p.rainfall += 0.09 * (500.0 - p.rainfall);
     }
 }
 
@@ -229,11 +231,11 @@ pub fn stamp_valley(region: &mut Region, edge: &RiverEdge) {
     let mark_2x2 = |region: &mut Region, px: i32, pz: i32| {
         for ox in 0..=1 {
             for oz in 0..=1 {
-                if let Some(p) = region.at_mut(px + ox, pz + oz) {
-                    if p.is_land() {
-                        p.river = true;
-                        p.rainfall += 0.09 * (500.0 - p.rainfall);
-                    }
+                if let Some(p) = region.at_mut(px + ox, pz + oz)
+                    && p.is_land()
+                {
+                    p.river = true;
+                    p.rainfall += 0.09 * (500.0 - p.rainfall);
                 }
             }
         }

@@ -1,0 +1,2 @@
+[alias]
+d = "doc --document-private-items --open"

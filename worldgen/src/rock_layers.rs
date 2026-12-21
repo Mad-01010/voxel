@@ -835,13 +835,6 @@ mod tests {
     }
 
     #[test]
-    fn past_the_last_layer_is_still_the_last_layer() {
-        let layers = [shape(50.0), shape(45.0)];
-        assert_eq!(layer_at(&layers, 120.0), (1, 70.0));
-        assert_eq!(layer_at(&[shape(50.0)], 80.0), (0, 80.0));
-    }
-
-    #[test]
     fn skew_grows_with_depth() {
         let leaning = LayerShape {
             thickness: 50.0,

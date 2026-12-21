@@ -16,7 +16,7 @@ impl Camera {
             yaw: 0.0,
             pitch: 0.0,
             fovy: 70.0,
-            znear: 0.1,
+            znear: 0.2,
             zfar: 1000.0,
         }
     }

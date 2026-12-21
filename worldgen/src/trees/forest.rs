@@ -7,26 +7,35 @@
 //!    random swaps and zooms break that up, and forests get edges.
 //! 2. **The species** ([`ForestEntry`]): each has a climate it grows in. A column's
 //!    candidates are the species whose climate fits, best fit first.
-//! 3. **The trees** ([`place_forest`]): the forest type decides how many trees a chunk
-//!    tries, and how many species it mixes; each tree picks a spot and a species, then
-//!    a normal, dead or old-growth tree of that species.
-//! 4. **The forest floor**, also in [`place_forest`]: bushes, then if any tree grew,
+//! 3. **The soil** ([`place_forest`]), first, in every chunk: each species that could
+//!    grow at the chunk's corner brings its soil area (duff, podzol or alfisol, see
+//!    [`crate::soil_discs`]), which changes the soil where the forest is thick.
+//! 4. **The trees**, also in [`place_forest`]: the forest type decides how many trees a
+//!    chunk tries, and how many species it mixes; each tree picks a spot and a species,
+//!    then a normal, dead or old-growth tree of that species. A "floating" species
+//!    (mangrove) stands its tree on the water's surface, or just above it, and lets its
+//!    roots reach down.
+//! 5. **The forest floor**, also in [`place_forest`]: bushes, then if any tree grew,
 //!    twigs and fallen leaves scattered about, drifts of fallen leaves, and now and then
 //!    a fallen log. Each picks its species the same way the trees do.
 //!
-//! Not here yet: soil discs, pinecones, and krummholz (small shrubby trees near a
-//! species' cold limit: where TFC would grow one, nothing grows for now).
+//! Near a species' cold limit (within 5 °C of it, certainly within 2.5), a tree of the
+//! five that can (aspen, Douglas fir, pine, spruce, white cedar) may come up as
+//! krummholz instead: a stunted shrub of a tree, a column 1 to 4 blocks tall
+//! ([`TerrainBlock::Krummholz`]).
 
 use super::{
-    table::FOREST_ENTRIES,
+    table::{DEAD_FOREST_ENTRIES, FOREST_ENTRIES, MANGROVE_FOREST_ENTRIES},
     tree::{Site, Tree, grows_on},
 };
 use crate::{
-    features::{Condition, Placement, Placements, Step, ground, replaceable},
+    biome::Biome,
+    features::{Condition, Ground, Placement, Placements, Step, ground, replaceable},
     fill::{SEA_LEVEL_Y, TerrainBlock, TerrainChunk},
     layer::{AdjacentLayer, Area, Layer, Neighbours, cell_rng, zoom::ZoomLayer},
     noise::{Noise2D, OpenSimplex2D},
     rng::Rng,
+    soil_discs::{SoilArea, place_soil_area},
     surface::ChunkClimate,
     wood::{Axis, Layers, MAX_FALLEN_LEAVES, Wood, WoodPart},
 };
@@ -518,6 +527,9 @@ pub struct ForestEntry {
     /// One in this many chunks with trees of this species gets a fallen log; 0 for
     /// never.
     pub fallen_tree_chance: u32,
+    /// The soil it brings where the forest is thick (TFC's `soil_disc`: duff, podzol or
+    /// alfisol), if any.
+    pub soil: Option<SoilArea>,
 }
 
 /// The climate at one spot, as the species see it.
@@ -574,12 +586,21 @@ impl ForestEntry {
     }
 }
 
-/// The species that grow at a spot, best fit first (TFC's `getTrees`), cut down to what
-/// the forest type allows: at most `max_tree_types` of them, and an "alternate" forest
-/// drops its best fits while more than one is left.
+/// The forest's species that grow at a spot, best fit first (TFC's `getTrees`), cut down
+/// to what the forest type allows: at most `max_tree_types` of them, and an "alternate"
+/// forest drops its best fits while more than one is left. (TFC's `forest` feature:
+/// [`Forest::candidates`] does the same for any of the three.)
 pub fn candidates(spot: SpotClimate, forest: ForestType) -> Vec<&'static ForestEntry> {
-    let mut entries: Vec<&ForestEntry> =
-        FOREST_ENTRIES.iter().filter(|e| e.grows_at(spot)).collect();
+    candidates_among(&FOREST_ENTRIES, spot, forest)
+}
+
+/// [`candidates`] from any list of species.
+fn candidates_among(
+    species: &'static [ForestEntry],
+    spot: SpotClimate,
+    forest: ForestType,
+) -> Vec<&'static ForestEntry> {
+    let mut entries: Vec<&ForestEntry> = species.iter().filter(|e| e.grows_at(spot)).collect();
     entries.sort_by(|a, b| {
         a.distance_from_mean(spot)
             .total_cmp(&b.distance_from_mean(spot))
@@ -609,35 +630,174 @@ fn choose<'a>(rng: &mut Rng, entries: &[&'a ForestEntry]) -> Option<&'a ForestEn
 
 // ---- placing ----
 
-/// A chunk's forest: decides how many trees and bushes to try and tries each, then if
-/// any tree grew, covers the ground (TFC's `ForestFeature.place`).
+/// Whether a biome has TFC's mangrove forest (`tfc:mangrove_forest` in its
+/// `large_features`): only salt marshes.
+///
+/// * `biome`: The biome.
+pub fn has_mangrove_forest(biome: Biome) -> bool {
+    biome == Biome::SaltMarsh
+}
+
+/// One of TFC's forest features in one chunk: its list of species and the chunk's
+/// forest type. TFC has three (`ForestConfig`, each a tag of entries): the forest, the
+/// dead forest in lowlands, and the mangrove forest in salt marshes.
+#[derive(Clone, Copy, Debug)]
+pub struct Forest {
+    /// The chunk's forest type (from [`forest_stack`]), the same for all three.
+    pub forest_type: ForestType,
+    /// The species it draws from.
+    pub species: &'static [ForestEntry],
+}
+
+impl Forest {
+    /// TFC's `forest` (the `#tfc:forest_trees` entries) in a chunk.
+    ///
+    /// * `forest_type`: The chunk's forest type.
+    pub fn normal(forest_type: ForestType) -> Forest {
+        Forest {
+            forest_type,
+            species: &FOREST_ENTRIES,
+        }
+    }
+
+    /// TFC's `dead_forest` (`#tfc:dead_forest_trees`: the same species, every tree
+    /// dead) in a chunk.
+    ///
+    /// * `forest_type`: The chunk's forest type.
+    pub fn dead(forest_type: ForestType) -> Forest {
+        Forest {
+            forest_type,
+            species: &DEAD_FOREST_ENTRIES,
+        }
+    }
+
+    /// TFC's `mangrove_forest` (`#tfc:mangrove_forest_trees`: mangroves only) in a
+    /// chunk.
+    ///
+    /// * `forest_type`: The chunk's forest type.
+    pub fn mangrove(forest_type: ForestType) -> Forest {
+        Forest {
+            forest_type,
+            species: &MANGROVE_FOREST_ENTRIES,
+        }
+    }
+
+    /// The species that grow at a spot, as [`candidates`] picks them.
+    ///
+    /// * `spot`: The spot's climate.
+    fn candidates(self, spot: SpotClimate) -> Vec<&'static ForestEntry> {
+        candidates_among(self.species, spot, self.forest_type)
+    }
+}
+
+/// Whether a biome has TFC's forest (its `large_features` list has `tfc:forest`): all
+/// but the open sea, shores, dunes, flats, ice sheets and salt marshes.
+///
+/// * `biome`: The biome.
+pub fn has_forest(biome: Biome) -> bool {
+    use Biome::*;
+    !matches!(
+        biome,
+        CoastalDunes
+            | DeepOcean
+            | DeepOceanTrench
+            | DuneSea
+            | GuanoIsland
+            | IceSheet
+            | IceSheetMountains
+            | IceSheetOceanic
+            | IceSheetOceanicMountains
+            | IceSheetShieldVolcano
+            | IceSheetTuyas
+            | IceSheetVolcanicMountains
+            | IceSheetVolcanicOceanicMountains
+            | MudFlats
+            | Ocean
+            | OceanReef
+            | OceanRidge
+            | OldShieldVolcanoShore
+            | RockyShores
+            | SaltFlats
+            | SaltMarsh
+            | ShieldVolcanoShore
+            | Shore
+            | SubglacialLake
+            | TidalFlats
+    )
+}
+
+/// Whether a biome has TFC's dead forest (`tfc:dead_forest` in its `large_features`):
+/// only lowlands.
+///
+/// * `biome`: The biome.
+pub fn has_dead_forest(biome: Biome) -> bool {
+    biome == Biome::Lowlands
+}
+
+/// Which of the forests' own random number streams: the dead forest's. (TFC gives each
+/// placed feature its own; the forest itself shares the chunk's feature stream, as it
+/// always has here.)
+pub const DEAD_FOREST_FEATURE: u64 = 1;
+
+/// The mangrove forest's random number stream (see [`DEAD_FOREST_FEATURE`]).
+pub const MANGROVE_FOREST_FEATURE: u64 = 2;
+
+/// Salt for [`forest_rng`].
+const FOREST_SALT: u64 = 0x666f_7265_7374_7321; // "forests!"
+
+/// The random numbers for one of the extra forest features in one chunk.
+///
+/// * `seed`: The world seed.
+/// * `feature`: Which: [`DEAD_FOREST_FEATURE`] or [`MANGROVE_FOREST_FEATURE`].
+/// * `chunk_x`, `chunk_z`: The chunk.
+pub fn forest_rng(seed: u64, feature: u64, chunk_x: i32, chunk_z: i32) -> Rng {
+    Rng::from_parts(&[
+        seed,
+        FOREST_SALT,
+        feature,
+        chunk_x as u32 as u64,
+        chunk_z as u32 as u64,
+    ])
+}
+
+/// A chunk's forest (TFC's `ForestFeature.place`): its soil ([`place_forest_soils`]),
+/// then, if the forest type's chance comes up, decides how many trees and bushes to try
+/// and tries each, then if any tree grew, covers the ground.
 ///
 /// * `out`: Where the trees' blocks go.
 /// * `proto`: The chunk, from `generate_proto`.
+/// * `ground`: The ground around the chunk, for the soil areas reaching past it.
 /// * `chunk_x`, `chunk_z`: Its position, in chunks.
-/// * `forest`: Its forest type, from [`forest_stack`].
+/// * `forest`: Which forest feature, with the chunk's forest type (from
+///   [`forest_stack`]).
+/// * `densities`: The forest density of the 3x3 chunks around it, `[dx + 1][dz + 1]`.
 /// * `climate`: Its climate.
 /// * `rng`: Its random numbers, for features.
 ///
-/// Returns how many trees grew. Bushes and the forest floor aren't counted.
+/// Returns how many trees grew. Bushes, soil and the forest floor aren't counted.
+#[allow(clippy::too_many_arguments)]
 pub fn place_forest(
     out: &mut Placements,
     proto: &TerrainChunk,
-    chunk_x: i32,
-    chunk_z: i32,
-    forest: ForestType,
+    ground: &impl Ground,
+    (chunk_x, chunk_z): (i32, i32),
+    forest: Forest,
+    densities: [[u8; 3]; 3],
     climate: &ChunkClimate,
     rng: &mut Rng,
 ) -> usize {
-    let stats = forest.stats();
-    if rng.next_f64() as f32 > stats.per_chunk_chance {
-        return 0;
-    }
     let site = Site {
         chunk: proto,
+        ground,
         chunk_x,
         chunk_z,
     };
+    // Before the chance, as TFC does: a sparse forest's soil is there in every chunk.
+    place_forest_soils(out, &site, ground, forest, densities, climate);
+    let stats = forest.forest_type.stats();
+    if rng.next_f64() as f32 > stats.per_chunk_chance {
+        return 0;
+    }
     let tree_tries = between(rng, stats.trees);
     let bush_tries = between(rng, stats.bushes);
     let grown = (0..tree_tries)
@@ -656,12 +816,49 @@ pub fn place_forest(
     grown
 }
 
+/// The forest's soil (TFC's `ForestFeature.placeSoilDisc`): the species that could grow
+/// at the chunk's north-west corner (just above its ground, cut down by the forest type
+/// as for trees: [`candidates`]) each place their soil area, in that order, so where
+/// they overlap the last wins. Every area is placed whole: TFC calls the soil features
+/// directly, so the climate filter on their placed versions (podzol and alfisol only
+/// below 20 °C) never applies. No random numbers are drawn.
+///
+/// * `out`: Where it goes.
+/// * `site`: The chunk.
+/// * `ground`: The ground around it.
+/// * `forest`: Which forest feature, with the chunk's forest type.
+/// * `densities`: The forest density of the 3x3 chunks around it.
+/// * `climate`: Its climate.
+fn place_forest_soils(
+    out: &mut Placements,
+    site: &Site,
+    ground: &impl Ground,
+    forest: Forest,
+    densities: [[u8; 3]; 3],
+    climate: &ChunkClimate,
+) {
+    let (x, z) = (16 * site.chunk_x, 16 * site.chunk_z);
+    let y = site.chunk.height(0, 0) + 1;
+    for entry in forest.candidates(spot_at(climate, x, y, z)) {
+        if let Some(area) = entry.soil {
+            place_soil_area(
+                out,
+                ground,
+                (site.chunk_x, site.chunk_z),
+                densities,
+                area,
+                Step::LargeFeatures,
+            );
+        }
+    }
+}
+
 /// The climate at a spot: column `(x, z)`, `y` blocks up.
 fn spot_at(climate: &ChunkClimate, x: i32, y: i32, z: i32) -> SpotClimate {
     let column = climate.at(x, z);
     SpotClimate {
         temperature: temperature_at(y, column.temperature),
-        groundwater: column.rainfall,
+        groundwater: column.average_groundwater(),
         rain_variance: column.rain_variance,
         elevation: y,
     }
@@ -698,17 +895,17 @@ fn push(out: &mut Placements, pos: [i32; 3], block: TerrainBlock, condition: Con
 fn place_bush(
     out: &mut Placements,
     site: &Site,
-    forest: ForestType,
+    forest: Forest,
     climate: &ChunkClimate,
     rng: &mut Rng,
 ) {
     let (x, mut y, z) = random_column(site, rng);
     // TFC's world-surface height: on top of any water. (Then no bush: it needs dry land.)
-    while site.block([x, y, z]) == Some(TerrainBlock::Water) {
+    while site.block([x, y, z]).is_some_and(TerrainBlock::is_water) {
         y += 1;
     }
     let spot = spot_at(climate, x, y, z);
-    let Some(entry) = choose(rng, &candidates(spot, forest)) else {
+    let Some(entry) = choose(rng, &forest.candidates(spot)) else {
         return;
     };
     let dry_and_open = site.block([x, y, z]) == Some(TerrainBlock::Air);
@@ -764,7 +961,7 @@ fn bush_part(
 fn place_groundcover(
     out: &mut Placements,
     site: &Site,
-    forest: ForestType,
+    forest: Forest,
     climate: &ChunkClimate,
     rng: &mut Rng,
     tries: u32,
@@ -773,7 +970,7 @@ fn place_groundcover(
         return;
     }
     let (x, y, z) = random_column(site, rng);
-    let Some(entry) = choose(rng, &candidates(spot_at(climate, x, y, z), forest)) else {
+    let Some(entry) = choose(rng, &forest.candidates(spot_at(climate, x, y, z))) else {
         return;
     };
     let twig = TerrainBlock::Wood(entry.wood, WoodPart::Twig);
@@ -796,13 +993,13 @@ fn place_groundcover(
 fn place_leaf_piles(
     out: &mut Placements,
     site: &Site,
-    forest: ForestType,
+    forest: Forest,
     climate: &ChunkClimate,
     rng: &mut Rng,
     tries: u32,
 ) {
     let (x, y, z) = random_column(site, rng);
-    let Some(entry) = choose(rng, &candidates(spot_at(climate, x, y, z), forest)) else {
+    let Some(entry) = choose(rng, &forest.candidates(spot_at(climate, x, y, z))) else {
         return;
     };
     if !entry.fallen_leaves {
@@ -834,7 +1031,7 @@ fn place_leaf_piles(
 fn place_fallen_log(
     out: &mut Placements,
     site: &Site,
-    forest: ForestType,
+    forest: Forest,
     climate: &ChunkClimate,
     rng: &mut Rng,
 ) {
@@ -842,7 +1039,7 @@ fn place_fallen_log(
     if !site.block([x, y - 1, z]).is_some_and(grows_on) {
         return;
     }
-    let Some(entry) = choose(rng, &candidates(spot_at(climate, x, y, z), forest)) else {
+    let Some(entry) = choose(rng, &forest.candidates(spot_at(climate, x, y, z))) else {
         return;
     };
     if entry.fallen_tree_chance == 0 || rng.below(entry.fallen_tree_chance) != 0 {
@@ -883,19 +1080,67 @@ fn between(rng: &mut Rng, (min, max): (u32, u32)) -> u32 {
     min + rng.below(max - min + 1)
 }
 
+/// A krummholz instead of a tree (TFC's `KrummholzFeature`, with its `uniform` 1 to 4
+/// height): a column of krummholz blocks on dirt (TFC's `tree_grows_on`, [`grows_on`]),
+/// as tall as the height drawn or up to the first thing in the way, the top one a tip.
+/// Nothing in water: TFC wants no fluid where it starts, and water isn't replaceable.
+///
+/// * `out`: Where its blocks go.
+/// * `site`: The chunk.
+/// * `wood`: Its species.
+/// * `pos`: Its bottom block, just above the ground.
+/// * `rng`: The forest's random numbers: the height is drawn first, whatever happens.
+///
+/// Returns whether it grew.
+fn place_krummholz(
+    out: &mut Placements,
+    site: &Site,
+    wood: Wood,
+    [x, y, z]: [i32; 3],
+    rng: &mut Rng,
+) -> bool {
+    let height = between(rng, (1, 4)) as i32;
+    if !site.block([x, y - 1, z]).is_some_and(grows_on) {
+        return false;
+    }
+    let tall = (0..height)
+        .take_while(|&i| site.block([x, y + i, z]).is_some_and(replaceable))
+        .count() as i32;
+    for i in 0..tall {
+        push(
+            out,
+            [x, y + i, z],
+            TerrainBlock::Krummholz(wood, i == tall - 1),
+            Condition::Replaceable,
+        );
+    }
+    tall > 0
+}
+
 /// Tries one tree at a random column (TFC's `ForestFeature.placeTree`).
 fn place_tree(
     out: &mut Placements,
     site: &Site,
-    forest: ForestType,
+    forest: Forest,
     climate: &ChunkClimate,
     rng: &mut Rng,
 ) -> bool {
     // Just above the top solid block: TFC's ocean floor height map.
     let (x, y, z) = random_column(site, rng);
     let spot = spot_at(climate, x, y, z);
-    let Some(entry) = choose(rng, &candidates(spot, forest)) else {
+    let Some(entry) = choose(rng, &forest.candidates(spot)) else {
         return false;
+    };
+    // A floating tree (TFC's `floating` entries: mangroves) goes on the surface of the
+    // water, or one above it (TFC's world surface height map), if the bed isn't deep.
+    let (y, spot) = if entry.floating {
+        if y < SEA_LEVEL_Y - 4 {
+            return false;
+        }
+        let y = site.ground.world_surface(x, z) + rng.below(2) as i32;
+        (y, spot_at(climate, x, y, z))
+    } else {
+        (y, spot)
     };
 
     let min = entry.climate.min_temperature;
@@ -906,14 +1151,14 @@ fn place_tree(
         ((min + 5.0 - spot.temperature) / 2.5).clamp(0.0, 1.0)
     };
     let tree = if entry.krummholz && (rng.next_f64() as f32) < krummholz_chance {
-        return false; // krummholz: not yet
-    } else if forest.sub_type() == SubType::Primary
+        return place_krummholz(out, site, entry.wood, [x, y, z], rng);
+    } else if forest.forest_type.sub_type() == SubType::Primary
         && entry.old_growth_chance > 0
         && rng.below(entry.old_growth_chance) == 0
     {
         entry.old_growth
     } else if entry.dead_chance > 0
-        && (rng.below(entry.dead_chance) == 0 || forest.sub_type() == SubType::Dead)
+        && (rng.below(entry.dead_chance) == 0 || forest.forest_type.sub_type() == SubType::Dead)
     {
         entry.dead
     } else if entry.spoiler_old_growth_chance > 0 && rng.below(entry.spoiler_old_growth_chance) == 0
@@ -928,6 +1173,7 @@ fn place_tree(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::trees::tree::Only;
     use crate::{
         features::Step,
         fill::{MIN_Y, TerrainBlock},
@@ -944,10 +1190,346 @@ mod tests {
         }
     }
 
+    /// A chunk of grass at y 63, with a uniform climate.
+    fn meadow(temperature: f32, rainfall: f32) -> (TerrainChunk, ChunkClimate) {
+        let mut chunk = TerrainChunk::new();
+        for z in 0..16 {
+            for x in 0..16 {
+                chunk.set(x, (63 - MIN_Y) as usize, z, TerrainBlock::GRASS);
+                chunk.set_height(x, z, 63);
+            }
+        }
+        let climate = ChunkClimate::uniform(ColumnClimate {
+            temperature,
+            rainfall,
+            rain_variance: 0.0,
+            base_groundwater: 0.0,
+        });
+        (chunk, climate)
+    }
+
+    /// The soil changes a forest places, and how many trees grew.
+    fn forest_soils(
+        forest: ForestType,
+        densities: [[u8; 3]; 3],
+        temperature: f32,
+    ) -> (Vec<crate::features::SoilChange>, usize) {
+        let (chunk, climate) = meadow(temperature, 300.0);
+        let mut out = Placements::new(0, 0);
+        let grown = place_forest(
+            &mut out,
+            &chunk,
+            &Only(&chunk),
+            (0, 0),
+            Forest::normal(forest),
+            densities,
+            &climate,
+            &mut Rng::new(3),
+        );
+        let changes = out
+            .step(Step::LargeFeatures)
+            .iter()
+            .filter_map(|p| match p.condition {
+                Condition::SoilColumn { change, depth } => {
+                    assert_eq!(depth, 7);
+                    Some(change)
+                }
+                _ => None,
+            })
+            .collect();
+        (changes, grown)
+    }
+
     #[test]
-    fn the_table_has_every_wood_once() {
-        let woods: Vec<Wood> = FOREST_ENTRIES.iter().map(|e| e.wood).collect();
-        assert_eq!(woods, Wood::ALL.to_vec());
+    fn every_species_brings_the_soil_tfc_gives_it() {
+        use crate::soil_discs::{ALFISOL_AREA, DUFF_AREA, PODZOL_AREA};
+        let soil = |wood| FOREST_ENTRIES.iter().find(|e| e.wood == wood).unwrap().soil;
+        assert_eq!(soil(Wood::Spruce), Some(PODZOL_AREA));
+        assert_eq!(soil(Wood::Oak), Some(ALFISOL_AREA));
+        assert_eq!(soil(Wood::Kapok), Some(DUFF_AREA));
+        assert!(FOREST_ENTRIES.iter().all(|e| e.soil.is_some()));
+    }
+
+    #[test]
+    fn a_thick_forest_brings_its_soil_even_where_no_tree_grows() {
+        // Clearings never grow trees (their chance is 0), but the soil comes first. At
+        // -10 °C and 300 mm, spruce and its kind: podzol.
+        let (changes, grown) = forest_soils(ForestType::Clearing, [[4; 3]; 3], -10.0);
+        assert_eq!(grown, 0);
+        assert!(changes.len() >= 256, "{}", changes.len());
+        assert!(changes.contains(&crate::features::SoilChange::Podzol));
+        // Too thin around it: nothing.
+        let (changes, _) = forest_soils(ForestType::Clearing, [[0; 3]; 3], -10.0);
+        assert!(changes.is_empty());
+        // Too cold for any species: nothing either.
+        let (changes, _) = forest_soils(ForestType::Clearing, [[4; 3]; 3], -40.0);
+        assert!(changes.is_empty());
+    }
+
+    /// The krummholz columns among some placements: each one's blocks, bottom up.
+    fn krummholz_columns(out: &Placements) -> HashMap<(i32, i32), Vec<(i32, TerrainBlock)>> {
+        let mut columns: HashMap<(i32, i32), Vec<(i32, TerrainBlock)>> = HashMap::new();
+        for p in out.step(Step::LargeFeatures) {
+            if let TerrainBlock::Krummholz(..) = p.block {
+                assert_eq!(p.condition, Condition::Replaceable);
+                columns
+                    .entry((p.pos[0], p.pos[2]))
+                    .or_default()
+                    .push((p.pos[1], p.block));
+            }
+        }
+        columns
+    }
+
+    #[test]
+    fn a_krummholz_is_a_column_topped_by_a_tip() {
+        let (mut chunk, _) = meadow(-14.0, 300.0);
+        // A log two blocks over (3, 3) stops the krummholz there under it.
+        chunk.set(
+            3,
+            (66 - MIN_Y) as usize,
+            3,
+            TerrainBlock::Wood(Wood::Oak, WoodPart::Log(Axis::Y)),
+        );
+        let ground = Only(&chunk);
+        let site = Site {
+            chunk: &chunk,
+            ground: &ground,
+            chunk_x: 0,
+            chunk_z: 0,
+        };
+        let mut heights = Vec::new();
+        for seed in 0..40 {
+            let mut out = Placements::new(0, 0);
+            assert!(place_krummholz(
+                &mut out,
+                &site,
+                Wood::Pine,
+                [5, 64, 5],
+                &mut Rng::new(seed)
+            ));
+            let column = &krummholz_columns(&out)[&(5, 5)];
+            let tall = column.len();
+            heights.push(tall);
+            for (i, &(y, block)) in column.iter().enumerate() {
+                assert_eq!(y, 64 + i as i32);
+                assert_eq!(block, TerrainBlock::Krummholz(Wood::Pine, i == tall - 1));
+            }
+            let mut out = Placements::new(0, 0);
+            place_krummholz(&mut out, &site, Wood::Pine, [3, 64, 3], &mut Rng::new(seed));
+            assert!(
+                krummholz_columns(&out)[&(3, 3)].len() <= 2,
+                "stops under the log"
+            );
+        }
+        heights.sort();
+        heights.dedup();
+        assert_eq!(heights, [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn a_krummholz_needs_dirt_under_it() {
+        let (mut chunk, _) = meadow(-14.0, 300.0);
+        chunk.set(5, (63 - MIN_Y) as usize, 5, TerrainBlock::Sand);
+        let ground = Only(&chunk);
+        let site = Site {
+            chunk: &chunk,
+            ground: &ground,
+            chunk_x: 0,
+            chunk_z: 0,
+        };
+        let mut out = Placements::new(0, 0);
+        assert!(!place_krummholz(
+            &mut out,
+            &site,
+            Wood::Pine,
+            [5, 64, 5],
+            &mut Rng::new(1)
+        ));
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn trees_at_their_cold_edge_grow_as_krummholz() {
+        // At -14 °C every conifer that grows here is within 2.5 °C of its cold limit, so
+        // every tree that comes up is krummholz.
+        let (chunk, climate) = meadow(-14.0, 300.0);
+        let mut columns = 0;
+        for seed in 0..10 {
+            let mut out = Placements::new(0, 0);
+            let grown = place_forest(
+                &mut out,
+                &chunk,
+                &Only(&chunk),
+                (0, 0),
+                Forest::normal(ForestType::SecondaryDense),
+                [[0; 3]; 3],
+                &climate,
+                &mut Rng::new(seed),
+            );
+            let found = krummholz_columns(&out);
+            assert!(
+                found.len() <= grown,
+                "{} columns, {grown} grown",
+                found.len()
+            );
+            assert!(
+                !out.step(Step::LargeFeatures)
+                    .iter()
+                    .any(|p| matches!(p.block, TerrainBlock::Wood(_, WoodPart::Log(_)))),
+                "no full trees"
+            );
+            columns += found.len();
+        }
+        assert!(columns > 10, "{columns}");
+        // A little warmer, well away from every limit: trees, never krummholz.
+        let (chunk, climate) = meadow(-6.0, 300.0);
+        let mut out = Placements::new(0, 0);
+        place_forest(
+            &mut out,
+            &chunk,
+            &Only(&chunk),
+            (0, 0),
+            Forest::normal(ForestType::SecondaryDense),
+            [[0; 3]; 3],
+            &climate,
+            &mut Rng::new(1),
+        );
+        assert!(krummholz_columns(&out).is_empty());
+    }
+
+    #[test]
+    fn salt_marshes_and_the_sea_have_no_forest_and_only_lowlands_a_dead_one() {
+        assert!(has_forest(Biome::Lowlands) && has_forest(Biome::Plains));
+        assert!(has_forest(Biome::OceanAtolls), "TFC lists it there");
+        for biome in [
+            Biome::SaltMarsh,
+            Biome::Ocean,
+            Biome::Shore,
+            Biome::IceSheet,
+        ] {
+            assert!(!has_forest(biome), "{biome:?}");
+        }
+        assert!(has_dead_forest(Biome::Lowlands));
+        assert!(!has_dead_forest(Biome::Plains));
+    }
+
+    #[test]
+    fn the_dead_forest_is_the_same_species_all_dead() {
+        assert_eq!(DEAD_FOREST_ENTRIES.len(), FOREST_ENTRIES.len());
+        for (dead, alive) in DEAD_FOREST_ENTRIES.iter().zip(&FOREST_ENTRIES) {
+            assert_eq!(dead.wood, alive.wood);
+            assert_eq!(dead.climate, alive.climate);
+            assert!(std::ptr::eq(dead.dead, alive.dead), "the same dead tree");
+            assert_eq!(dead.dead_chance, 1, "{:?}", dead.wood);
+            assert_eq!(dead.fallen_tree_chance, 8, "{:?}", dead.wood);
+        }
+    }
+
+    #[test]
+    fn a_dead_forest_grows_dead_trees() {
+        // Dead trees have no leaves (only bushes bring some), so the same forest grows
+        // far fewer leaves dead.
+        let (chunk, climate) = meadow(10.0, 300.0);
+        let leaves = |forest: Forest| {
+            let mut total = 0;
+            for seed in 0..6 {
+                let mut out = Placements::new(0, 0);
+                place_forest(
+                    &mut out,
+                    &chunk,
+                    &Only(&chunk),
+                    (0, 0),
+                    forest,
+                    [[0; 3]; 3],
+                    &climate,
+                    &mut Rng::new(seed),
+                );
+                total += out
+                    .step(Step::LargeFeatures)
+                    .iter()
+                    .filter(|p| matches!(p.block, TerrainBlock::Wood(_, WoodPart::Leaves)))
+                    .count();
+            }
+            total
+        };
+        let alive = leaves(Forest::normal(ForestType::SecondaryDense));
+        let dead = leaves(Forest::dead(ForestType::SecondaryDense));
+        assert!(dead * 5 < alive, "{dead} dead, {alive} alive");
+    }
+
+    #[test]
+    fn mangroves_stand_over_the_marsh_on_their_roots() {
+        use crate::soil::{Soil, SoilBlock};
+        // Mud at y 61 under a block of salt water, air from sea level up: a salt marsh.
+        let mut chunk = TerrainChunk::new();
+        for z in 0..16 {
+            for x in 0..16 {
+                for y in 55..=61 {
+                    let mud = TerrainBlock::Soil(SoilBlock::Mud, Soil::Fluvisol);
+                    chunk.set(x, (y - MIN_Y) as usize, z, mud);
+                }
+                let water = TerrainBlock::Water(crate::fluid::Fluid::Salt);
+                chunk.set(x, (62 - MIN_Y) as usize, z, water);
+                chunk.set_height(x, z, 61);
+            }
+        }
+        let climate = ChunkClimate::uniform(ColumnClimate {
+            temperature: 25.0,
+            rainfall: 350.0,
+            rain_variance: 0.0,
+            base_groundwater: 0.0,
+        });
+        let (mut grown, mut roots, mut lowest_log) = (0, 0, i32::MAX);
+        for seed in 0..8 {
+            let mut out = Placements::new(0, 0);
+            grown += place_forest(
+                &mut out,
+                &chunk,
+                &Only(&chunk),
+                (0, 0),
+                Forest::mangrove(ForestType::SecondaryDense),
+                [[0; 3]; 3],
+                &climate,
+                &mut Rng::new(seed),
+            );
+            for p in out.step(Step::LargeFeatures) {
+                match p.block {
+                    _ if p.condition == Condition::Root => roots += 1,
+                    TerrainBlock::Wood(wood, WoodPart::Log(_) | WoodPart::Bark) => {
+                        assert_eq!(wood, Wood::Mangrove);
+                        if p.condition == Condition::Replaceable {
+                            lowest_log = lowest_log.min(p.pos[1]);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(grown > 10, "{grown} mangroves");
+        assert!(roots > grown * 5, "{roots} roots for {grown} trees");
+        // On the water's surface (y 63) or above: never in it.
+        assert!(lowest_log >= SEA_LEVEL_Y, "{lowest_log}");
+    }
+
+    #[test]
+    fn only_salt_marshes_grow_mangroves() {
+        assert!(has_mangrove_forest(Biome::SaltMarsh));
+        assert!(!has_mangrove_forest(Biome::Lowlands) && !has_forest(Biome::SaltMarsh));
+    }
+
+    #[test]
+    fn the_tables_have_every_wood_once() {
+        // The forest has all but mangrove, which has its own.
+        let woods: Vec<Wood> = FOREST_ENTRIES
+            .iter()
+            .chain(&MANGROVE_FOREST_ENTRIES)
+            .map(|e| e.wood)
+            .collect();
+        let mut all = Wood::ALL.to_vec();
+        all.retain(|&w| w != Wood::Mangrove);
+        all.push(Wood::Mangrove);
+        assert_eq!(woods, all);
     }
 
     #[test]
@@ -1073,7 +1655,7 @@ mod tests {
         let mut chunk = TerrainChunk::new();
         for z in 0..16 {
             for x in 0..16 {
-                chunk.set(x, (63 - MIN_Y) as usize, z, TerrainBlock::Grass);
+                chunk.set(x, (63 - MIN_Y) as usize, z, TerrainBlock::GRASS);
                 chunk.set_height(x, z, 63);
             }
         }
@@ -1081,14 +1663,16 @@ mod tests {
             temperature: 10.0,
             rainfall: 300.0,
             rain_variance: 0.0,
+            base_groundwater: 0.0,
         });
         let mut out = Placements::new(0, 0);
         let grown = place_forest(
             &mut out,
             &chunk,
-            0,
-            0,
-            ForestType::PrimaryDiverse,
+            &Only(&chunk),
+            (0, 0),
+            Forest::normal(ForestType::PrimaryDiverse),
+            [[0; 3]; 3],
             &climate,
             &mut Rng::new(9),
         );
@@ -1101,7 +1685,7 @@ mod tests {
         let mut chunk = TerrainChunk::new();
         for z in 0..16 {
             for x in 0..16 {
-                chunk.set(x, (63 - MIN_Y) as usize, z, TerrainBlock::Grass);
+                chunk.set(x, (63 - MIN_Y) as usize, z, TerrainBlock::GRASS);
                 chunk.set_height(x, z, 63);
             }
         }
@@ -1109,6 +1693,7 @@ mod tests {
             temperature: 10.0,
             rainfall: 300.0,
             rain_variance: 0.0,
+            base_groundwater: 0.0,
         });
         // Over many chunks: twigs and fallen leaves on the surface, and logs lying along
         // x or z.
@@ -1118,9 +1703,10 @@ mod tests {
             place_forest(
                 &mut out,
                 &chunk,
-                0,
-                0,
-                ForestType::PrimaryDiverse,
+                &Only(&chunk),
+                (0, 0),
+                Forest::normal(ForestType::PrimaryDiverse),
+                [[0; 3]; 3],
                 &climate,
                 &mut Rng::new(seed),
             );
@@ -1143,8 +1729,10 @@ mod tests {
         assert!(logs >= 3, "fallen logs {logs}");
 
         // Bushes: a bark block on the ground, wrapped in leaves.
+        let ground = Only(&chunk);
         let site = Site {
             chunk: &chunk,
+            ground: &ground,
             chunk_x: 0,
             chunk_z: 0,
         };
@@ -1154,7 +1742,7 @@ mod tests {
             place_bush(
                 &mut out,
                 &site,
-                ForestType::PrimaryDiverse,
+                Forest::normal(ForestType::PrimaryDiverse),
                 &climate,
                 &mut rng,
             );
@@ -1176,15 +1764,17 @@ mod tests {
             temperature: 10.0,
             rainfall: 300.0,
             rain_variance: 0.0,
+            base_groundwater: 0.0,
         });
         let mut out = Placements::new(0, 0);
         assert_eq!(
             place_forest(
                 &mut out,
                 &chunk,
-                0,
-                0,
-                ForestType::Grassland,
+                &Only(&chunk),
+                (0, 0),
+                Forest::normal(ForestType::Grassland),
+                [[0; 3]; 3],
                 &climate,
                 &mut Rng::new(1)
             ),

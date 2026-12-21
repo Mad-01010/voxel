@@ -205,6 +205,10 @@ pub struct RiverBuilder {
 
 impl RiverBuilder {
     /// A river with its mouth at `(x, z)`, heading `angle` inland.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each is an independent setting of one river; only two callers"
+    )]
     pub fn new(
         index: u32,
         rng: Rng,

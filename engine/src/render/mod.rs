@@ -1,8 +1,11 @@
+pub mod crack;
 pub mod depth;
 pub mod frustum;
 pub mod mipmaps;
 pub mod outline;
+pub mod precipitation;
 pub mod sky;
+pub mod text;
 pub mod texture;
 pub mod texture_assets;
 pub mod ui;
@@ -14,30 +17,34 @@ use cgmath::SquareMatrix;
 use wgpu::util::DeviceExt;
 use winit::window::Window;
 
-use crate::world::calendar::TIME_OF_YEAR;
 use crate::{
     meshing::mesh::{MeshData, quad_indices},
+    render::crack::CrackRenderer,
     render::depth::{DEPTH_FORMAT, DepthTexture},
     render::outline::OutlineRenderer,
+    render::precipitation::PrecipitationRenderer,
     render::sky::SkyRenderer,
+    render::text::TextRenderer,
     render::ui::UiRenderer,
     render::vertex::Vertex,
     ui::hud_vertices,
     ui::icons,
     world::chunk::{CHUNK_X, CHUNK_Y, CHUNK_Z, ChunkPos},
-    world::snapshot::{FogSnapshot, FrameSnapshot, MeshUpdate},
+    world::snapshot::{FogSnapshot, FrameSnapshot, GpuStats, MeshUpdate},
+    world::visibility::{SECTION_HEIGHT, SECTIONS, SectionPos},
 };
 
-/// Converts a projection matrix from OpenGL's depth range to wgpu's.
+/// Converts a projection matrix from OpenGL's depth range to wgpu's reverse-Z range.
 ///
-/// `cgmath` builds projections for OpenGL, where clip-space depth runs from -1 to 1.
-/// wgpu expects 0 to 1, so this squashes and shifts z (`z * 0.5 + w * 0.5`) and
-/// leaves x and y alone.
+/// `cgmath` builds projections for OpenGL, where clip-space depth runs from -1 (near) to
+/// 1 (far). wgpu uses 0 to 1; mapping near to 1 and far to 0 (`z' = -0.5 * z + 0.5 * w`)
+/// puts float32's dense exponent precision far from the camera, where thin offsets like
+/// morning glory's 0.05 px would otherwise lose depth separation past ~50 blocks.
 #[rustfmt::skip]
 const OPENGL_TO_WGPU: cgmath::Matrix4<f32> = cgmath::Matrix4::new(
     1.0, 0.0, 0.0, 0.0,
     0.0, 1.0, 0.0, 0.0,
-    0.0, 0.0, 0.5, 0.0,
+    0.0, 0.0, -0.5, 0.0,
     0.0, 0.0, 0.5, 1.0,
 );
 
@@ -50,11 +57,25 @@ struct CameraUniform {
     /// x = daylight (0 = night, 1 = noon), y = fog start, z = fog end, w = time of year
     /// (0 to 1, from the start of January), for leaf colours.
     sky: [f32; 4],
-    /// xyz: the camera's position in the world. w: unused.
+    /// xyz: the camera's position in the world. w: seconds since the renderer started,
+    /// wrapped at [`CLOCK_WRAP`], for animation (water's frames).
     eye: [f32; 4],
-    /// rgb: the colour distant terrain fades to. w: unused.
+    /// rgb: the colour distant terrain fades to. w: how warm the time of year is in the north,
+    /// -1 to 1, for the climate's colours.
     fog_colour: [f32; 4],
+    /// The same as `view_proj`, but for positions relative to the camera (`position -
+    /// eye`): the translation is taken out, in f64 on the CPU. Block geometry uses this one:
+    /// a far-out vertex's world position is large, and multiplying it by a matrix with a
+    /// large translation loses more than the 0.003 blocks that keep morning glory's layers
+    /// apart, so they flickered.
+    relative_view_proj: [[f32; 4]; 4],
 }
+
+/// Where the shader's clock wraps back to 0, in seconds. A float keeps fewer fractions
+/// of a second the bigger it gets, so the clock is kept small. Anything animated by it
+/// must come back to where it started after this long, so the wrap doesn't show: both
+/// water animations run a whole number of loops in it (a texture test checks).
+const CLOCK_WRAP: f64 = 1024.0;
 
 impl CameraUniform {
     /// Builds the uniform from the game's matrix, applying [`OPENGL_TO_WGPU`].
@@ -62,18 +83,35 @@ impl CameraUniform {
     /// * `view_proj`: The camera's view-projection matrix, in OpenGL conventions.
     /// * `daylight`: How much sky light reaches the ground, 0.0 to 1.0.
     /// * `time_of_year`: From 0 (the start of January) to 1.
+    /// * `warmth_of_year`: From -1 (January) to 1 (July).
+    /// * `clock`: Seconds since the renderer started, any size: it's wrapped here.
     fn from_view_proj(
         view_proj: cgmath::Matrix4<f32>,
         eye: [f32; 3],
         daylight: f32,
         fog: &FogSnapshot,
         time_of_year: f32,
+        warmth_of_year: f32,
+        clock: f64,
     ) -> Self {
+        let full = OPENGL_TO_WGPU * view_proj;
+        // full * translate(eye), in f64: it maps `position - eye` to what `full` maps `position` to.
+        let to_f64 = |m: cgmath::Matrix4<f32>| m.cast::<f64>().unwrap_or_else(|| unreachable!());
+        let relative = to_f64(full)
+            * cgmath::Matrix4::from_translation(cgmath::Vector3::new(
+                eye[0] as f64,
+                eye[1] as f64,
+                eye[2] as f64,
+            ));
         Self {
-            view_proj: (OPENGL_TO_WGPU * view_proj).into(),
+            view_proj: full.into(),
+            relative_view_proj: relative
+                .cast::<f32>()
+                .unwrap_or_else(|| unreachable!())
+                .into(),
             sky: [daylight, fog.start, fog.end, time_of_year],
-            eye: [eye[0], eye[1], eye[2], 0.0],
-            fog_colour: [fog.colour[0], fog.colour[1], fog.colour[2], 0.0],
+            eye: [eye[0], eye[1], eye[2], clock.rem_euclid(CLOCK_WRAP) as f32],
+            fog_colour: [fog.colour[0], fog.colour[1], fog.colour[2], warmth_of_year],
         }
     }
 }
@@ -125,15 +163,37 @@ impl QuadIndices {
 /// (1.5 MB). Doubled whenever a mesh needs more.
 const INITIAL_QUAD_CAPACITY: u32 = 1 << 16;
 
-/// One chunk's meshes, uploaded to the GPU. At least one of the two parts is there:
-/// a chunk with neither isn't stored at all.
-struct GpuMesh {
+/// One section's meshes, uploaded to the GPU. At least one of the two parts is there:
+/// a section with neither isn't stored at all.
+struct GpuSection {
     /// Solid and cutout geometry, drawn in the main pass.
     opaque: Option<GpuBuffers>,
     /// Translucent geometry, drawn blended after everything opaque.
     translucent: Option<GpuBuffers>,
-    /// Binds this chunk's [`ChunkUniform`], so it's drawn in the right place.
+}
+
+impl GpuSection {
+    /// How many bytes its vertex buffers take.
+    fn bytes(&self) -> u64 {
+        [&self.opaque, &self.translucent]
+            .into_iter()
+            .flatten()
+            .map(|b| b.vertex_buffer.size())
+            .sum()
+    }
+}
+
+/// The sections of one chunk that are on the GPU, and where the chunk is. At least one
+/// section is there: a chunk with none isn't stored at all.
+///
+/// The sections' vertices are in the chunk's coordinates (y 0 to 383), so they all
+/// share the chunk's origin.
+struct GpuChunk {
+    /// Binds this chunk's [`ChunkUniform`], so its sections are drawn in the right
+    /// place.
     origin_bind_group: wgpu::BindGroup,
+    /// Each section's meshes, bottom first, `None` where it has none.
+    sections: [Option<GpuSection>; SECTIONS],
 }
 
 /// Builds a pipeline for chunk meshes. The opaque and translucent pipelines share
@@ -201,7 +261,8 @@ fn chunk_pipeline(
         depth_stencil: Some(wgpu::DepthStencilState {
             format: DEPTH_FORMAT,
             depth_write_enabled: Some(!translucent),
-            depth_compare: Some(wgpu::CompareFunction::Less),
+            // Reverse-Z: nearer geometry has a larger depth value (1 = near, 0 = far).
+            depth_compare: Some(wgpu::CompareFunction::Greater),
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
         }),
@@ -215,24 +276,31 @@ fn chunk_pipeline(
     })
 }
 
-/// The order to draw translucent chunks in: farthest from the eye first, so each
+/// The order to draw translucent sections in: farthest from the eye first, so each
 /// layer of water blends over what's behind it.
 ///
-/// Sorted by the distance to each chunk's centre. That's not exact (two chunks' water
-/// can interleave), but water doesn't draw faces against water, so you rarely look
-/// through more than one surface and the error doesn't show.
+/// Sorted by the distance to each section's centre. That's not exact (two sections'
+/// water can interleave), but water doesn't draw faces against water, so you rarely
+/// look through more than one surface and the error doesn't show.
 ///
-/// * `chunks`: The chunks with translucent geometry to draw.
+/// * `sections`: The sections with translucent geometry to draw.
 /// * `eye`: The camera's position, in world coordinates.
-fn back_to_front(mut chunks: Vec<ChunkPos>, eye: [f32; 3]) -> Vec<ChunkPos> {
-    let size = [CHUNK_X as f32, CHUNK_Y as f32, CHUNK_Z as f32];
-    let dist2 = |pos: &ChunkPos| -> f32 {
+fn back_to_front(mut sections: Vec<SectionPos>, eye: [f32; 3]) -> Vec<SectionPos> {
+    let size = [CHUNK_X as f32, SECTION_HEIGHT as f32, CHUNK_Z as f32];
+    let dist2 = |pos: &SectionPos| -> f32 {
         (0..3)
             .map(|i| (pos[i] as f32 * size[i] + size[i] / 2.0 - eye[i]).powi(2))
             .sum()
     };
-    chunks.sort_by(|a, b| dist2(b).total_cmp(&dist2(a)));
-    chunks
+    sections.sort_by(|a, b| dist2(b).total_cmp(&dist2(a)));
+    sections
+}
+
+/// The chunk a section is in.
+///
+/// * `pos`: The section.
+fn chunk_of(pos: SectionPos) -> ChunkPos {
+    [pos[0], 0, pos[2]]
 }
 
 /// Draws the world: owns the GPU device, the surface it presents to, and everything
@@ -251,8 +319,11 @@ pub struct Renderer {
     pipeline: wgpu::RenderPipeline,
     /// The pipeline that draws chunks' translucent meshes, blended, after the opaque ones.
     translucent_pipeline: wgpu::RenderPipeline,
-    /// The uploaded mesh of every chunk that has one.
-    meshes: HashMap<ChunkPos, GpuMesh>,
+    /// The uploaded sections of every chunk that has some.
+    meshes: HashMap<ChunkPos, GpuChunk>,
+    /// The bytes of every vertex buffer in `meshes`, kept up to date as sections come
+    /// and go.
+    mesh_bytes: u64,
     /// The camera uniform, rewritten every frame.
     camera_buffer: wgpu::Buffer,
     /// Binds the camera uniform (group 0).
@@ -268,10 +339,18 @@ pub struct Renderer {
     chunk_bind_group_layout: wgpu::BindGroupLayout,
     /// Draws the wireframe around the targeted block.
     outline: OutlineRenderer,
+    /// Draws the cracks on the block being broken.
+    crack: CrackRenderer,
+    /// Draws falling rain and snow.
+    precipitation: PrecipitationRenderer,
     /// Draw the sky.
     sky: SkyRenderer,
     /// Draw the UI.
     ui: UiRenderer,
+    /// Draws the debug screen's text over everything else.
+    text: TextRenderer,
+    /// When the renderer started: the shader's clock counts from here.
+    started: std::time::Instant,
 }
 
 /// Why a frame couldn't be drawn, when the renderer can't carry on by itself.
@@ -356,7 +435,9 @@ impl Renderer {
                 start: 0.0,
                 end: 1.0,
             },
-            TIME_OF_YEAR,
+            0.5,
+            1.0,
+            0.0,
         );
         let camera_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Camera Buffer"),
@@ -594,8 +675,12 @@ impl Renderer {
         );
 
         let outline = OutlineRenderer::new(&device, &camera_bind_group_layout, config.format);
+        let crack = CrackRenderer::new(&device, &queue, &camera_bind_group_layout, config.format);
+        let precipitation =
+            PrecipitationRenderer::new(&device, &queue, &camera_bind_group_layout, config.format);
         let sky = SkyRenderer::new(&device, &queue, config.format);
         let ui = UiRenderer::new(&device, &texture_bind_group_layout, config.format);
+        let text = TextRenderer::new(&device, &queue, config.format);
 
         // Before `Self { .. }`, which moves `device` in: fields are built in the order
         // they're written, so `&device` there would come after the move.
@@ -611,14 +696,19 @@ impl Renderer {
             translucent_pipeline,
             quad_indices,
             meshes: HashMap::new(),
+            mesh_bytes: 0,
             camera_buffer,
             camera_bind_group,
             texture_bind_group,
             depth_texture,
             chunk_bind_group_layout,
             outline,
+            crack,
+            precipitation,
             sky,
             ui,
+            text,
+            started: std::time::Instant::now(),
         })
     }
 
@@ -645,20 +735,11 @@ impl Renderer {
         }
     }
 
-    /// Copies a chunk's meshes to the GPU: buffers for each part it has, and a small
-    /// uniform holding where the chunk sits in the world.
+    /// Makes the small uniform holding where a chunk sits in the world, and its bind
+    /// group.
     ///
-    /// * `pos`: The chunk the meshes belong to.
-    /// * `opaque`, `translucent`: Its two parts, `None` where empty.
-    ///
-    /// Returns the uploaded meshes. They aren't stored here: see
-    /// [`Renderer::apply_mesh_update`].
-    fn upload_mesh(
-        &mut self,
-        pos: ChunkPos,
-        opaque: Option<&MeshData>,
-        translucent: Option<&MeshData>,
-    ) -> GpuMesh {
+    /// * `pos`: The chunk.
+    fn origin_bind_group(&self, pos: ChunkPos) -> wgpu::BindGroup {
         let origin = ChunkUniform {
             origin: [
                 (pos[0] * CHUNK_X as i32) as f32,
@@ -676,40 +757,76 @@ impl Renderer {
                 usage: wgpu::BufferUsages::UNIFORM,
             });
 
-        let origin_bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Chunk Origin Bind Group"),
             layout: &self.chunk_bind_group_layout,
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,
                 resource: origin_buffer.as_entire_binding(),
             }],
-        });
+        })
+    }
 
-        GpuMesh {
-            opaque: opaque.map(|m| self.upload_buffers(m)),
-            translucent: translucent.map(|m| self.upload_buffers(m)),
-            origin_bind_group,
+    /// Applies the game's mesh changes: uploads new section meshes, replacing any old
+    /// ones for the same section, and drops the meshes of sections that no longer have
+    /// any. A chunk's origin is made with its first section and dropped with its last.
+    ///
+    /// * `updates`: The changes, as produced by the game each frame. An update with
+    ///   neither part removes the section.
+    pub fn apply_mesh_update(&mut self, updates: Vec<MeshUpdate>) {
+        for update in updates {
+            let chunk = chunk_of(update.pos);
+            let section = update.pos[1] as usize;
+            if update.is_removal() {
+                if let Some(gpu) = self.meshes.get_mut(&chunk) {
+                    if let Some(old) = gpu.sections[section].take() {
+                        self.mesh_bytes -= old.bytes();
+                    }
+                    if gpu.sections.iter().all(Option::is_none) {
+                        self.meshes.remove(&chunk);
+                    }
+                }
+                continue;
+            }
+            let uploaded = GpuSection {
+                opaque: update.opaque.as_ref().map(|m| self.upload_buffers(m)),
+                translucent: update.translucent.as_ref().map(|m| self.upload_buffers(m)),
+            };
+            if !self.meshes.contains_key(&chunk) {
+                let origin_bind_group = self.origin_bind_group(chunk);
+                self.meshes.insert(
+                    chunk,
+                    GpuChunk {
+                        origin_bind_group,
+                        sections: Default::default(),
+                    },
+                );
+            }
+            self.mesh_bytes += uploaded.bytes();
+            let slot = &mut self.meshes.get_mut(&chunk).unwrap().sections[section];
+            if let Some(old) = slot.replace(uploaded) {
+                self.mesh_bytes -= old.bytes();
+            }
         }
     }
 
-    /// Applies the game's mesh changes: uploads new meshes, replacing any old ones for
-    /// the same chunk, and drops the meshes of chunks that no longer have any.
-    ///
-    /// * `updates`: The changes, as produced by the game each frame. An update with
-    ///   neither part removes the chunk.
-    pub fn apply_mesh_update(&mut self, updates: Vec<MeshUpdate>) {
-        for update in updates {
-            if update.is_removal() {
-                self.meshes.remove(&update.pos);
-            } else {
-                let gpu_mesh = self.upload_mesh(
-                    update.pos,
-                    update.opaque.as_ref(),
-                    update.translucent.as_ref(),
-                );
-                self.meshes.insert(update.pos, gpu_mesh);
-            }
+    /// What the renderer holds, for the debug screen.
+    pub fn stats(&self) -> GpuStats {
+        GpuStats {
+            mesh_bytes: self.mesh_bytes,
         }
+    }
+
+    /// A section's meshes and its chunk's origin, if it has any on the GPU.
+    ///
+    /// * `pos`: The section.
+    fn section(&self, pos: SectionPos) -> Option<(&GpuSection, &wgpu::BindGroup)> {
+        let chunk = self.meshes.get(&chunk_of(pos))?;
+        let section = chunk
+            .sections
+            .get(usize::try_from(pos[1]).ok()?)?
+            .as_ref()?;
+        Some((section, &chunk.origin_bind_group))
     }
 
     /// Resizes the surface and the depth buffer to match the window.
@@ -731,8 +848,8 @@ impl Renderer {
     /// Draws one frame.
     ///
     /// Uploads the camera and outline target, clears the screen and the depth buffer,
-    /// draws every visible chunk that has a mesh, then the outline on top, and
-    /// presents.
+    /// draws every visible chunk that has a mesh, then the outline, the HUD and the
+    /// debug text on top, and presents.
     ///
     /// A frame that can't be drawn is skipped, not treated as a failure: the window
     /// timing out or being hidden, a validation error (logged), or an out-of-date
@@ -744,29 +861,35 @@ impl Renderer {
     /// Returns an error only if the surface was lost, which the caller can't recover
     /// from without recreating it.
     pub fn render(&mut self, snapshot: &FrameSnapshot) -> Result<(), RenderError> {
+        let clock = self.started.elapsed().as_secs_f64();
         // Upload this frame's camera matrix.
         let uniform = CameraUniform::from_view_proj(
             snapshot.view_proj,
             snapshot.eye,
             snapshot.daylight,
             &snapshot.fog,
-            TIME_OF_YEAR,
+            snapshot.time_of_year,
+            snapshot.warmth_of_year,
+            clock,
         );
         self.queue
             .write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&uniform));
-        self.sky.update(
-            &self.queue,
-            snapshot.view_proj, // see the note below about the depth-range correction
-            snapshot.sun_direction,
-            snapshot.daylight,
-            snapshot.sky_colour,
-            snapshot.fog.colour,
-        );
+        self.sky.update(&self.queue, snapshot);
+        self.precipitation
+            .update(&self.queue, &snapshot.weather, snapshot.eye, clock);
         self.outline.set_target(&self.queue, snapshot.target_block);
+        self.crack.set_crack(&self.queue, snapshot.crack);
 
         let screen = (self.config.width, self.config.height);
         let hud_vertices = hud_vertices(&snapshot.hud, screen, icons::block_icon);
         self.ui.update(&self.queue, screen, &hud_vertices);
+        self.text.prepare(
+            &self.device,
+            &self.queue,
+            screen,
+            snapshot.ui_scale,
+            &snapshot.debug_lines,
+        );
 
         let output = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(surface_texture) => surface_texture,
@@ -817,7 +940,8 @@ impl Renderer {
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &self.depth_texture.view,
                     depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
+                        // Reverse-Z clears to the far plane (0.0).
+                        load: wgpu::LoadOp::Clear(0.0),
                         store: wgpu::StoreOp::Store,
                     }),
                     stencil_ops: None,
@@ -837,25 +961,23 @@ impl Renderer {
                 self.quad_indices.buffer.slice(..),
                 wgpu::IndexFormat::Uint32,
             );
-            for pos in &snapshot.visible_chunks {
-                let Some(mesh) = self.meshes.get(pos) else {
-                    continue;
-                };
-                if let Some(buffers) = &mesh.opaque {
-                    render_pass.set_bind_group(1, &mesh.origin_bind_group, &[]);
+            for &pos in &snapshot.visible_sections {
+                if let Some((section, origin)) = self.section(pos)
+                    && let Some(buffers) = &section.opaque
+                {
+                    render_pass.set_bind_group(1, origin, &[]);
                     draw_buffers(&mut render_pass, buffers);
                 }
             }
 
-            // Then translucent geometry, blended over it, farthest chunks first.
-            let with_water: Vec<ChunkPos> = snapshot
-                .visible_chunks
+            // Then translucent geometry, blended over it, farthest sections first.
+            let with_water: Vec<SectionPos> = snapshot
+                .visible_sections
                 .iter()
                 .copied()
-                .filter(|pos| {
-                    self.meshes
-                        .get(pos)
-                        .is_some_and(|m| m.translucent.is_some())
+                .filter(|&pos| {
+                    self.section(pos)
+                        .is_some_and(|(s, _)| s.translucent.is_some())
                 })
                 .collect();
             render_pass.set_pipeline(&self.translucent_pipeline);
@@ -864,17 +986,23 @@ impl Renderer {
                 wgpu::IndexFormat::Uint32,
             );
             for pos in back_to_front(with_water, snapshot.eye) {
-                let mesh = &self.meshes[&pos];
-                if let Some(buffers) = &mesh.translucent {
-                    render_pass.set_bind_group(1, &mesh.origin_bind_group, &[]);
+                if let Some((section, origin)) = self.section(pos)
+                    && let Some(buffers) = &section.translucent
+                {
+                    render_pass.set_bind_group(1, origin, &[]);
                     draw_buffers(&mut render_pass, buffers);
                 }
             }
+            self.precipitation
+                .draw(&mut render_pass, &self.camera_bind_group);
+            self.crack.draw(&mut render_pass, &self.camera_bind_group);
             self.outline.draw(&mut render_pass, &self.camera_bind_group);
             self.ui.draw(&mut render_pass, &self.texture_bind_group);
+            self.text.draw(&mut render_pass);
         }
         self.queue.submit(std::iter::once(encoder.finish()));
         self.queue.present(output);
+        self.text.end_frame();
 
         Ok(())
     }
@@ -892,9 +1020,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn translucent_chunks_are_drawn_farthest_first() {
-        let eye = [8.0, 100.0, 8.0]; // inside chunk [0, 0, 0]
-        let order = back_to_front(vec![[0, 0, 0], [3, 0, 0], [-1, 0, 0], [0, 0, 2]], eye);
-        assert_eq!(order, vec![[3, 0, 0], [0, 0, 2], [-1, 0, 0], [0, 0, 0]]);
+    fn every_shader_is_valid() {
+        // Naga is the compiler wgpu runs these through when the game starts; here a
+        // mistake in one fails a test instead.
+        use wgpu::naga::{front::wgsl, valid};
+        for (name, source) in [
+            ("block", include_str!("shaders/block.wgsl")),
+            ("crack", include_str!("shaders/crack.wgsl")),
+            ("outline", include_str!("shaders/outline.wgsl")),
+            ("precipitation", include_str!("shaders/precipitation.wgsl")),
+            ("sky", include_str!("shaders/sky.wgsl")),
+            ("ui", include_str!("shaders/ui.wgsl")),
+        ] {
+            let module = wgsl::parse_str(source)
+                .unwrap_or_else(|e| panic!("{name}.wgsl: {}", e.emit_to_string(source)));
+            let flags = valid::ValidationFlags::all();
+            valid::Validator::new(flags, valid::Capabilities::default())
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("{name}.wgsl: {}", e.emit_to_string(source)));
+        }
+    }
+
+    #[test]
+    fn translucent_sections_are_drawn_farthest_first() {
+        let eye = [8.0, 100.0, 8.0]; // inside section [0, 6, 0]
+        let order = back_to_front(
+            vec![[0, 6, 0], [3, 6, 0], [-1, 6, 0], [0, 6, 2], [0, 0, 0]],
+            eye,
+        );
+        assert_eq!(
+            order,
+            vec![[0, 0, 0], [3, 6, 0], [0, 6, 2], [-1, 6, 0], [0, 6, 0]]
+        );
     }
 }

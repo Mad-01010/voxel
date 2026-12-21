@@ -5,8 +5,11 @@
 use std::collections::VecDeque;
 
 use crate::{
-    world::chunk::{CHUNK_X, CHUNK_Y, CHUNK_Z, ChunkPos},
+    blocks::BlockId,
+    meshing::SectionMask,
+    world::chunk::{CHUNK_X, CHUNK_Y, CHUNK_Z, Chunk, ChunkPos},
     world::split_world_pos,
+    world::visibility::{SECTION_HEIGHT, SECTIONS},
 };
 
 /// The brightest a light level can be. Levels run from 0 (dark) to this, and light
@@ -139,24 +142,16 @@ pub enum Channel {
 /// The level a neighbouring cell receives from a lit cell.
 ///
 /// Full sky light going straight down keeps its level (sunlight doesn't dim in clear
-/// air); everything else loses one.
+/// air); everything else loses one. A neighbour that dims sky light (water: see
+/// [`LightGrid::dims_sky`]) takes a level off even full sky light, so it fades with
+/// depth instead of reaching the bottom at full strength.
 ///
 /// * `level`: The level of the cell the light is leaving.
 /// * `dir`: The direction to the neighbour, one of [`DIRS`].
 /// * `channel`: Which kind of light is spreading.
+/// * `into_dimming`: Whether the neighbour dims sky light.
 ///
 /// Returns the level the neighbour would be lit to. Never goes below 0.
-pub fn propagated(level: u8, dir: [i32; 3], channel: Channel) -> u8 {
-    propagated_into(level, dir, channel, false)
-}
-
-/// Like [`propagated`], for a neighbour that may dim sky light (water: see
-/// [`LightGrid::dims_sky`]). Full sky light falling into such a cell loses a level
-/// like any other light, so it fades with depth instead of reaching the bottom at full
-/// strength.
-///
-/// * `level`, `dir`, `channel`: As for [`propagated`].
-/// * `into_dimming`: Whether the neighbour dims sky light.
 pub fn propagated_into(level: u8, dir: [i32; 3], channel: Channel, into_dimming: bool) -> u8 {
     if matches!(channel, Channel::Sky) && dir == [0, -1, 0] && level == MAX_LIGHT && !into_dimming {
         MAX_LIGHT
@@ -312,6 +307,30 @@ pub fn relight_cell(
     changed
 }
 
+/// Lights a cell that has only got brighter: it gives off more light than it did, and lets light
+/// through as it did. Nothing has to be taken away, so this is quicker than [`relight_cell`].
+///
+/// * `grid`: The grid to fix.
+/// * `pos`: The cell that changed, in world coordinates.
+/// * `channel`: Which kind of light to fix.
+/// * `emits`: The level the new block gives off.
+///
+/// Returns every position whose level changed. A position can appear more than once.
+pub fn brighten_cell(
+    grid: &mut impl LightGrid,
+    pos: [i32; 3],
+    channel: Channel,
+    emits: u8,
+) -> Vec<[i32; 3]> {
+    if grid.light(pos, channel) >= emits {
+        return Vec::new();
+    }
+    grid.set_light(pos, channel, emits);
+    let mut changed = spread_channel(grid, &[pos], channel);
+    changed.push(pos);
+    changed
+}
+
 /// Spreads one channel's light outward from some starting cells.
 ///
 /// A flood fill: each cell passes light to its open neighbours, which keep it only if
@@ -395,7 +414,7 @@ pub struct LightRegion {
 
 impl LightRegion {
     /// Creates a region with every cell opaque and dark, same as unloaded space in
-    /// the `World` impl. Fill in the loaded chunks with [`LightRegion::set_cell`].
+    /// the `World` impl. Fill in the loaded chunks with [`LightRegion::copy_in`].
     ///
     /// * `origin`: The world position of the region's minimum corner.
     pub fn new(origin: [i32; 3]) -> Self {
@@ -429,6 +448,57 @@ impl LightRegion {
         }
     }
 
+    /// Where the row along x at a chunk's local y and z starts in the region's arrays.
+    ///
+    /// * `place`: The chunk's place among the 3x3, each 0 to 2.
+    /// * `y`, `z`: The row, local to the chunk.
+    fn row_at([cx, cz]: [usize; 2], y: usize, z: usize) -> usize {
+        cx * CHUNK_X + RX * (y + RY * (cz * CHUNK_Z + z))
+    }
+
+    /// Copies a chunk into the region, a row at a time.
+    ///
+    /// * `place`: Its place among the 3x3 (x, then z), each 0 to 2.
+    /// * `blocks`: Its blocks.
+    /// * `light`: Its light.
+    pub fn copy_in(&mut self, place: [usize; 2], blocks: &Chunk, light: &ChunkLight) {
+        for z in 0..CHUNK_Z {
+            for y in 0..CHUNK_Y {
+                let to = Self::row_at(place, y, z);
+                let from = ChunkLight::index(0, y, z);
+                self.light[to..to + CHUNK_X].copy_from_slice(&light.block[from..from + CHUNK_X]);
+                self.sky[to..to + CHUNK_X].copy_from_slice(&light.sky[from..from + CHUNK_X]);
+                let opaque = &mut self.opaque[to..to + CHUNK_X];
+                let dims = &mut self.dims[to..to + CHUNK_X];
+                for ((&block, opaque), dims) in blocks.row(y, z).iter().zip(opaque).zip(dims) {
+                    // Most of a chunk is air, so that's asked first.
+                    *opaque = block != BlockId::Air && block.is_opaque();
+                    *dims = block != BlockId::Air && block.dims_sky();
+                }
+            }
+        }
+        for ([x, y, z], _) in blocks.waterlogged() {
+            self.dims[Self::row_at(place, y, z) + x] = true;
+        }
+    }
+
+    /// Copies a chunk's light out of the region.
+    ///
+    /// * `place`: Its place among the 3x3 (x, then z), each 0 to 2.
+    pub fn copy_out(&self, place: [usize; 2]) -> ChunkLight {
+        let mut light = ChunkLight::new();
+        for z in 0..CHUNK_Z {
+            for y in 0..CHUNK_Y {
+                let from = Self::row_at(place, y, z);
+                let to = ChunkLight::index(0, y, z);
+                light.block[to..to + CHUNK_X].copy_from_slice(&self.light[from..from + CHUNK_X]);
+                light.sky[to..to + CHUNK_X].copy_from_slice(&self.sky[from..from + CHUNK_X]);
+            }
+        }
+        light
+    }
+
+    #[cfg(test)]
     /// Sets a cell's opacity and block light, and resets its sky light to dark.
     /// Set sky light afterwards with `set_sky_light` if the cell has any.
     ///
@@ -446,6 +516,7 @@ impl LightRegion {
         self.sky[i] = 0;
     }
 
+    #[cfg(test)]
     /// Sets whether a cell dims falling sky light. Defaults to `false` for every cell.
     ///
     /// * `pos`: The cell, in world coordinates.
@@ -649,9 +720,10 @@ pub fn smooth_level(front: u8, side1: Option<u8>, side2: Option<u8>, corner: Opt
 
 // ---- which chunks need remeshing ----
 
-/// Finds the chunks whose mesh reads a given cell.
+/// Finds the sections whose mesh reads a given cell.
 ///
-/// A chunk's mesh includes a one-cell border of its neighbours, so a change at the
+/// A mesh reads one cell past its section on every side, so the sections above and below a
+/// cell at a section's edge count too. Across chunks, a chunk's mesh includes a one-cell border of its neighbours, so a change at the
 /// edge of a chunk affects the neighbours as well as its own chunk. That's its own
 /// chunk, plus every neighbour whose one-cell border includes the position: 1 chunk
 /// in the interior, up to 8 at a corner.
@@ -659,9 +731,9 @@ pub fn smooth_level(front: u8, side1: Option<u8>, side2: Option<u8>, corner: Opt
 /// * `pos`: The changed cell, in world coordinates. It may be a block or a light
 ///   change.
 ///
-/// Returns the chunk positions, including the cell's own chunk, whether or not they
-/// are loaded.
-pub fn chunks_affected_by(pos: [i32; 3]) -> impl Iterator<Item = ChunkPos> {
+/// Returns each chunk and the sections of it, including the cell's own, whether or not
+/// they are loaded.
+pub fn sections_affected_by(pos: [i32; 3]) -> impl Iterator<Item = (ChunkPos, SectionMask)> {
     let (chunk, local) = split_world_pos(pos);
     let sizes = [CHUNK_X, CHUNK_Y, CHUNK_Z];
 
@@ -676,11 +748,51 @@ pub fn chunks_affected_by(pos: [i32; 3]) -> impl Iterator<Item = ChunkPos> {
     let (y0, y1) = range(1);
     let (z0, z1) = range(2);
 
+    // In the chunk above it's the bottom section, and in the one below the top one.
+    let sections = move |dy: i32| -> SectionMask {
+        match dy {
+            -1 => 1 << (SECTIONS - 1),
+            0 => {
+                let y = local[1];
+                let below = y.saturating_sub(1) / SECTION_HEIGHT;
+                let above = (y + 1).min(CHUNK_Y - 1) / SECTION_HEIGHT;
+                1 << below | 1 << above
+            }
+            _ => 1,
+        }
+    };
+
     (x0..=x1).flat_map(move |dx| {
         (y0..=y1).flat_map(move |dy| {
-            (z0..=z1).map(move |dz| [chunk[0] + dx, chunk[1] + dy, chunk[2] + dz])
+            (z0..=z1).map(move |dz| {
+                let to = [chunk[0] + dx, chunk[1] + dy, chunk[2] + dz];
+                (to, sections(dy))
+            })
         })
     })
+}
+
+#[cfg(test)]
+mod affected_tests {
+    use super::*;
+
+    #[test]
+    fn a_cell_affects_the_sections_one_cell_away() {
+        let affected = |p| sections_affected_by(p).collect::<Vec<_>>();
+        assert_eq!(affected([5, 20, 5]), vec![([0, 0, 0], 0b10)]);
+        // The bottom layer of section 1, then the top one.
+        assert_eq!(affected([5, 16, 5]), vec![([0, 0, 0], 0b11)]);
+        assert_eq!(affected([5, 31, 5]), vec![([0, 0, 0], 0b110)]);
+        // At a corner of the chunk: the same sections in all four chunks.
+        let corner = affected([0, 16, 15]);
+        assert_eq!(corner.len(), 4);
+        assert!(corner.iter().all(|&(_, sections)| sections == 0b11));
+        // At the bottom of the world, the chunk under it (which never is) at its top.
+        assert_eq!(
+            affected([5, 0, 5]),
+            vec![([0, -1, 0], 1 << (SECTIONS - 1)), ([0, 0, 0], 1)]
+        );
+    }
 }
 
 #[cfg(test)]

@@ -20,9 +20,13 @@
 //! Thin spikes start anywhere and look for a ceiling to hang from, so icicles also hang
 //! under overhangs outside.
 //!
-//! Left out: TFC's springs (no flowing water yet), loose rocks on cave floors (they come
-//! with loose rocks on the surface), and guano. TFC uses its "hardened" rock for spike
-//! walls and columns, which is plain raw rock here.
+//! Left out: TFC's springs (they're in [`crate::springs`]), loose rocks on cave floors (they come
+//! from [`crate::loose_rocks::place_cave_rocks`]), and guano (TFC's `cave_guano_patch` never
+//! places: its fuzzy climate has no upper bounds, which compares against NaN).
+//!
+//! **Cave air.** TFC's noise caves and cenotes leave Minecraft's `cave_air`, its carvers (the
+//! winding tunnels and ravines) plain `air`, and columns and spikes only go into the first:
+//! carved tunnels are bare, unless they're flooded (spikes go into any water). [`Decorations::place`] is given the two masks to tell them apart.
 //!
 //! **Chunk borders.** In TFC a feature can spill a few blocks into the chunks next to it,
 //! because Minecraft generates features with the neighbouring chunks loaded. Here each
@@ -33,12 +37,14 @@
 use crate::{
     caves::{CarvingMask, carvable},
     fill::{MIN_Y, TerrainBlock, TerrainChunk, WORLD_HEIGHT},
+    fluid::Fluid,
     rng::Rng,
     rock::{Rock, RockForm, SpikePart},
 };
+use serde::{Deserialize, Serialize};
 
 /// A thin spike block: a cluster of thin posts, or the pointed end of one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ThinSpike {
     Pillar,
     Tip,
@@ -77,7 +83,8 @@ type Pos = (i32, i32, i32);
 /// over the edge.
 struct Decorating<'a> {
     chunk: &'a mut TerrainChunk,
-    mask: &'a CarvingMask,
+    /// The blocks that were opened as cave air.
+    cave_air: &'a CarvingMask,
 }
 
 impl Decorating<'_> {
@@ -85,7 +92,7 @@ impl Decorating<'_> {
     fn local((x, y, z): Pos) -> Option<(usize, usize, usize)> {
         let ly = y - MIN_Y;
         ((0..16).contains(&x) && (0..16).contains(&z) && (0..WORLD_HEIGHT as i32).contains(&ly))
-            .then(|| (x as usize, ly as usize, z as usize))
+            .then_some((x as usize, ly as usize, z as usize))
     }
 
     fn get(&self, pos: Pos) -> Option<TerrainBlock> {
@@ -98,28 +105,54 @@ impl Decorating<'_> {
         }
     }
 
-    /// Whether a position is cave air: carved, and still air (Minecraft's `CAVE_AIR`).
+    /// Whether a position is cave air: opened by the noise, and still air (Minecraft's
+    /// `CAVE_AIR`).
     fn is_cave_air(&self, pos: Pos) -> bool {
         Self::local(pos).is_some_and(|(x, y, z)| {
-            self.mask.get(x, y, z) && self.chunk.get(x, y, z) == TerrainBlock::Air
+            self.cave_air.get(x, y, z) && self.chunk.get(x, y, z) == TerrainBlock::Air
         })
     }
 
-    /// The rock of a raw rock block at `pos`, if that's what's there.
+    /// The rock of a raw or hardened rock block at `pos`, if that's what's there.
     fn raw_rock(&self, pos: Pos) -> Option<Rock> {
         match self.get(pos) {
-            Some(TerrainBlock::Rock(rock, RockForm::Raw)) => Some(rock),
+            Some(TerrainBlock::Rock(rock, RockForm::Raw | RockForm::Hardened)) => Some(rock),
             _ => None,
         }
     }
 
-    /// Puts `block` at `pos` if it's cave air (TFC's `replaceBlock`, which would also
-    /// fill a spike with water, and `replaceBlockWithoutFluid`; there's no water in the
-    /// caves yet, so they're the same here).
-    fn replace_cave_air(&mut self, pos: Pos, block: TerrainBlock) {
-        if self.is_cave_air(pos) {
-            self.set(pos, block);
+    /// Puts `block` at `pos`, if that's cave air, water or lava (TFC's `replaceBlock` for a
+    /// spike, which keeps the water, and `replaceBlockWithoutFluid` for rock).
+    ///
+    /// Departure: no spike goes in lava. TFC's hold it, as they do water.
+    fn fill_cave(&mut self, pos: Pos, block: TerrainBlock) {
+        match self.get(pos) {
+            Some(TerrainBlock::Water(fluid)) if is_spike(block) => {
+                let fluid = if fluid == Fluid::Salt {
+                    Fluid::Salt
+                } else {
+                    Fluid::Fresh
+                };
+                self.set_in(pos, block, Some(fluid));
+            }
+            Some(TerrainBlock::Water(_)) => self.set(pos, block),
+            Some(TerrainBlock::Lava) if !is_spike(block) => self.set(pos, block),
+            _ if self.is_cave_air(pos) => self.set(pos, block),
+            _ => {}
         }
+    }
+
+    /// Puts `block` at `pos`, holding water if there's some.
+    fn set_in(&mut self, pos: Pos, block: TerrainBlock, water: Option<Fluid>) {
+        match (Self::local(pos), water) {
+            (Some((x, y, z)), Some(fluid)) => self.chunk.set_waterlogged(x, y, z, block, fluid),
+            _ => self.set(pos, block),
+        }
+    }
+
+    /// The water at `pos`, plain or held.
+    fn water(&self, pos: Pos) -> Option<Fluid> {
+        Self::local(pos).and_then(|(x, y, z)| self.chunk.fluid(x, y, z))
     }
 }
 
@@ -149,8 +182,8 @@ fn spike_wall(world: &Decorating, rng: &mut Rng, pos: Pos) -> Option<(Direction,
 
 /// A small spike of `rock` at `pos`, pointing `direction` (TFC's `placeSmallSpike`).
 /// `size` (0 to 1) picks its length: under 0.2 a middle and a tip; under 0.7 base,
-/// middle and tip; otherwise a block of raw rock, then base, middle and tip. Each block
-/// only goes into cave air.
+/// middle and tip; otherwise a block of hardened rock, then base, middle and tip. Each block
+/// only goes into cave air or water. The wall it starts from is hardened.
 fn small_spike(world: &mut Decorating, pos: Pos, rock: Rock, direction: Direction, size: f32) {
     let spike = |part| TerrainBlock::Rock(rock, RockForm::Spike(part));
     let parts: &[TerrainBlock] = if size < 0.2 {
@@ -163,14 +196,18 @@ fn small_spike(world: &mut Decorating, pos: Pos, rock: Rock, direction: Directio
         ]
     } else {
         &[
-            TerrainBlock::Rock(rock, RockForm::Raw),
+            TerrainBlock::Rock(rock, RockForm::Hardened),
             spike(SpikePart::Base),
             spike(SpikePart::Middle),
             spike(SpikePart::Tip),
         ]
     };
+    let wall = up(pos, -direction);
+    if world.raw_rock(wall).is_some() {
+        world.set(wall, TerrainBlock::Rock(rock, RockForm::Hardened));
+    }
     for (i, &block) in parts.iter().enumerate() {
-        world.replace_cave_air(up(pos, direction * i as i32), block);
+        world.fill_cave(up(pos, direction * i as i32), block);
     }
 }
 
@@ -182,14 +219,14 @@ fn small_spike(world: &mut Decorating, pos: Pos, rock: Rock, direction: Directio
 /// as `2 * (1 - 1.5 * |y| / height)`. Each block of the cross-section, by its distance
 /// from the axis in units of that radius (squared):
 ///
-/// - under 0.7: raw rock;
-/// - under 0.85, half the time: raw rock, if the block before it along the spike is;
+/// - under 0.7: hardened rock;
+/// - under 0.85, half the time: hardened rock, if the block before it along the spike is;
 /// - under 1, a third of the time and past the wall: a small spike, pointing the same
 ///   way.
 ///
 /// Finally a full-size small spike on its tip.
 fn large_spike(world: &mut Decorating, rng: &mut Rng, pos: Pos, rock: Rock, direction: Direction) {
-    let raw = TerrainBlock::Rock(rock, RockForm::Raw);
+    let raw = TerrainBlock::Rock(rock, RockForm::Hardened);
     let height = 6 + rng.below(11) as i32;
     let radius = 2;
     let mut tip = 0;
@@ -204,13 +241,13 @@ fn large_spike(world: &mut Decorating, rng: &mut Rng, pos: Pos, rock: Rock, dire
                 let at = (pos.0 + x, pos.1 + y * direction, pos.2 + z);
                 let distance = (x * x + z * z) as f32 / radius_squared;
                 if distance < 0.7 {
-                    world.replace_cave_air(at, raw);
+                    world.fill_cave(at, raw);
                     if x == 0 && z == 0 {
                         tip = y;
                     }
                 } else if distance < 0.85 && rng.next_bool() {
                     if world.get(up(at, -direction)) == Some(raw) {
-                        world.replace_cave_air(at, raw);
+                        world.fill_cave(at, raw);
                     }
                 } else if distance < 1.0 && rng.below(3) == 0 && y > 0 {
                     let size = next_f32(rng);
@@ -227,11 +264,11 @@ fn large_spike(world: &mut Decorating, rng: &mut Rng, pos: Pos, rock: Rock, dire
 /// A column rising from the floor at `pos` until it meets the ceiling (TFC's
 /// `CaveColumnFeature`).
 ///
-/// Needs raw rock under it. Its radius at each height is
+/// Needs raw or hardened rock under it. Its radius at each height is
 /// `(amp * sin(period * y + offset) + 2) as i32`, so 1 or 2, wavering as it rises,
 /// with `amp` 0.25 to 0.6, `offset` 1 to 5 and `period` 0.4 to 0.6 drawn once. Each
-/// layer fills the disc `x² + z² < r²` with the raw rock at that height, whatever was
-/// there. It stops once the block above its centre isn't cave air.
+/// layer fills the disc `x² + z² < r²` with the hardened rock at that height, whatever was
+/// there. It stops once the block above its centre isn't cave air or lava.
 ///
 /// * `rock_at`: The rock layers' rock at a local position (x, world y, z).
 fn column(
@@ -248,7 +285,7 @@ fn column(
     }
     let (cx, mut y, cz) = pos;
     loop {
-        let rock = TerrainBlock::Rock(rock_at(cx, y, cz), RockForm::Raw);
+        let rock = TerrainBlock::Rock(rock_at(cx, y, cz), RockForm::Hardened);
         let radius = (amp * (period * y as f32 + offset).sin() + 2.0) as i32;
         for x in -radius..=radius {
             for z in -radius..=radius {
@@ -258,7 +295,8 @@ fn column(
             }
         }
         y += 1;
-        if !world.is_cave_air((cx, y, cz)) {
+        let above = (cx, y, cz);
+        if !world.is_cave_air(above) && world.get(above) != Some(TerrainBlock::Lava) {
             return;
         }
     }
@@ -267,7 +305,7 @@ fn column(
 // ---- thin spikes ----
 
 /// The settings of a thin spike feature (TFC's `ThinSpikeConfig`, and its placement).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug)]
 pub struct ThinSpikes {
     /// What it's made of: `Calcite` or `Icicle`.
     pub block: fn(ThinSpike) -> TerrainBlock,
@@ -283,7 +321,7 @@ pub struct ThinSpikes {
 impl ThinSpikes {
     /// Whether a spike block can go in this block (TFC's `isEmptyBlock`).
     fn empty(&self, block: TerrainBlock) -> bool {
-        block == TerrainBlock::Air || (self.underwater && block == TerrainBlock::Water)
+        block == TerrainBlock::Air || (self.underwater && block.is_water())
     }
 
     /// Whether a spike at `pos` would hang from something (TFC's
@@ -300,8 +338,13 @@ impl ThinSpikes {
 
     /// Puts a pillar block at `pos` if it's empty and can hang. Returns whether it did.
     fn place_block(&self, world: &mut Decorating, pos: Pos) -> bool {
-        if world.get(pos).is_some_and(|b| self.empty(b)) && self.can_hang(world, pos) {
-            world.set(pos, (self.block)(ThinSpike::Pillar));
+        let block = (self.block)(ThinSpike::Pillar);
+        let water = world.water(pos);
+        if world.get(pos).is_some_and(|b| self.empty(b))
+            && self.can_hang(world, pos)
+            && water.is_none_or(|fluid| block.can_hold(fluid))
+        {
+            world.set_in(pos, block, water);
             true
         } else {
             false
@@ -335,7 +378,8 @@ impl ThinSpikes {
             }
             let above = world.get(up(pos, 1));
             if above == Some((self.block)(ThinSpike::Pillar))
-                || (!self.underwater && above == Some(TerrainBlock::Ice))
+                || (!self.underwater
+                    && matches!(above, Some(TerrainBlock::Ice | TerrainBlock::SeaIce)))
             {
                 continue;
             }
@@ -354,7 +398,8 @@ impl ThinSpikes {
                 }
                 pos = up(pos, -1);
             }
-            world.set(pos, (self.block)(ThinSpike::Tip));
+            let water = world.water(pos);
+            world.set_in(pos, (self.block)(ThinSpike::Tip), water);
         }
     }
 }
@@ -421,19 +466,22 @@ impl Decorations {
     /// Decorates the caves of chunk `(chunk_x, chunk_z)`, in TFC's order.
     ///
     /// * `chunk`: The chunk, carved and with its veins.
-    /// * `mask`: Which blocks were carved.
+    /// * `mask`: Which blocks were carved, by the noise or the carvers: where features try.
+    /// * `cave_air`: Which of them the noise opened: where spikes and columns can go.
     /// * `rock_at`: The rock layers' rock at a local position (x, world y, z).
     /// * `temperature`: The average temperature of a local column, in °C.
+    #[allow(clippy::too_many_arguments)] // One chunk's worth, all from `generate_proto`.
     pub fn place(
         &self,
         chunk: &mut TerrainChunk,
         mask: &CarvingMask,
+        cave_air: &CarvingMask,
         chunk_x: i32,
         chunk_z: i32,
         rock_at: &dyn Fn(i32, i32, i32) -> Rock,
         temperature: &dyn Fn(i32, i32) -> f32,
     ) {
-        let mut world = Decorating { chunk, mask };
+        let mut world = Decorating { chunk, cave_air };
         // TFC's "25 above the bottom of the world".
         let low_cut = MIN_Y + 25;
         let away_from_edges = |(x, _, z): Pos| (2..14).contains(&x) && (2..14).contains(&z);
@@ -515,6 +563,7 @@ mod tests {
     use super::*;
 
     const GRANITE: TerrainBlock = TerrainBlock::Rock(Rock::Granite, RockForm::Raw);
+    const HARDENED: TerrainBlock = TerrainBlock::Rock(Rock::Granite, RockForm::Hardened);
 
     /// A chunk of granite with a carved room from y = 0 to 9 (inclusive) across it.
     fn cave_chunk() -> (TerrainChunk, CarvingMask) {
@@ -556,7 +605,7 @@ mod tests {
         let (mut chunk, mask) = cave_chunk();
         let world = Decorating {
             chunk: &mut chunk,
-            mask: &mask,
+            cave_air: &mask,
         };
         // On the floor, the wall is below: it can only point up.
         for seed in 0..20 {
@@ -577,11 +626,33 @@ mod tests {
     }
 
     #[test]
+    fn spikes_go_into_cave_air_only_not_carved_tunnels() {
+        let (mut chunk, mask) = cave_chunk();
+        let before = chunk.clone();
+        let nothing = CarvingMask::new();
+        let rock = |_, _, _| Rock::Granite;
+        Decorations::new(42).place(&mut chunk, &mask, &nothing, 3, 4, &rock, &|_, _| 10.0);
+        let spiky = |chunk: &TerrainChunk| {
+            (0..10).any(|y| {
+                (0..256).any(|i| {
+                    matches!(
+                        at(chunk, (i % 16, y, i / 16)),
+                        TerrainBlock::Rock(_, RockForm::Spike(_))
+                    )
+                })
+            })
+        };
+        assert!(!spiky(&chunk) && !spiky(&before));
+        Decorations::new(42).place(&mut chunk, &mask, &mask, 3, 4, &rock, &|_, _| 10.0);
+        assert!(spiky(&chunk));
+    }
+
+    #[test]
     fn small_spikes_taper_away_from_their_wall() {
         let (mut chunk, mask) = cave_chunk();
         let mut world = Decorating {
             chunk: &mut chunk,
-            mask: &mask,
+            cave_air: &mask,
         };
         small_spike(&mut world, (3, 9, 3), Rock::Granite, -1, 0.5);
         small_spike(&mut world, (8, 0, 8), Rock::Granite, 1, 0.9);
@@ -593,8 +664,8 @@ mod tests {
         assert_eq!(at(&chunk, (3, 6, 3)), TerrainBlock::Air);
         assert_eq!(
             at(&chunk, (8, 0, 8)),
-            GRANITE,
-            "big ones start with a raw block"
+            HARDENED,
+            "big ones start with a hardened block"
         );
         assert_eq!(at(&chunk, (8, 3, 8)), spike(SpikePart::Tip));
         assert_eq!(
@@ -612,14 +683,14 @@ mod tests {
         chunk.set(5, (50 - MIN_Y) as usize, 5, TerrainBlock::Air);
         let mut world = Decorating {
             chunk: &mut chunk,
-            mask: &mask,
+            cave_air: &mask,
         };
         small_spike(&mut world, (5, 50, 5), Rock::Granite, -1, 0.5);
         assert_eq!(at(&chunk, (5, 50, 5)), TerrainBlock::Air);
         mask.set(5, (50 - MIN_Y) as usize, 5);
         let mut world = Decorating {
             chunk: &mut chunk,
-            mask: &mask,
+            cave_air: &mask,
         };
         small_spike(&mut world, (5, 50, 5), Rock::Granite, -1, 0.5);
         assert_eq!(
@@ -630,11 +701,48 @@ mod tests {
     }
 
     #[test]
+    fn spikes_stand_in_flooded_caves_and_hold_their_water() {
+        let (mut chunk, mask) = cave_chunk();
+        let flood = [
+            TerrainBlock::Water(Fluid::Salt),
+            TerrainBlock::Water(Fluid::River(crate::flow::Flow::N)),
+            TerrainBlock::Lava,
+        ];
+        for (x, block) in [3, 6, 9].into_iter().zip(flood) {
+            for y in 0..10 {
+                chunk.set(x, (y - MIN_Y) as usize, 3, block);
+            }
+        }
+        let none = CarvingMask::new();
+        let mut world = Decorating {
+            chunk: &mut chunk,
+            cave_air: &none,
+        };
+        for x in [3, 6, 9] {
+            small_spike(&mut world, (x, 0, 3), Rock::Granite, 1, 0.9);
+        }
+        for (x, held) in [(3, Fluid::Salt), (6, Fluid::Fresh)] {
+            assert_eq!(world.get((x, 0, 3)), Some(HARDENED));
+            assert!(is_spike(world.get((x, 1, 3)).unwrap()));
+            assert_eq!(world.water((x, 1, 3)), Some(held));
+        }
+        assert_eq!(world.get((9, 0, 3)), Some(HARDENED));
+        assert_eq!(world.get((9, 1, 3)), Some(TerrainBlock::Lava));
+        CALCITE.place(&mut world, &mut Rng::new(3), (3, 5, 3));
+        let calcite =
+            (0..10).find(|&y| matches!(world.get((3, y, 3)), Some(TerrainBlock::Calcite(_))));
+        if let Some(y) = calcite {
+            assert_eq!(world.water((3, y, 3)), Some(Fluid::Salt));
+        }
+        assert_eq!(mask.count(), 2560, "the dry cave's");
+    }
+
+    #[test]
     fn features_never_write_outside_the_chunk() {
         let (mut chunk, mask) = cave_chunk();
         let mut world = Decorating {
             chunk: &mut chunk,
-            mask: &mask,
+            cave_air: &mask,
         };
         world.set((16, 5, 0), GRANITE);
         world.set((-1, 5, 0), GRANITE);
@@ -657,7 +765,7 @@ mod tests {
         }
         let mut world = Decorating {
             chunk: &mut chunk,
-            mask: &mask,
+            cave_air: &mask,
         };
         large_spike(&mut world, &mut Rng::new(4), (8, 0, 8), Rock::Granite, 1);
         let solid = |y| {
@@ -673,7 +781,7 @@ mod tests {
             solid(0),
             solid(4)
         );
-        assert_eq!(at(&chunk, (8, 0, 8)), GRANITE);
+        assert_eq!(at(&chunk, (8, 0, 8)), HARDENED);
         let top = (0..30)
             .rev()
             .find(|&y| at(&chunk, (8, y, 8)) != TerrainBlock::Air)
@@ -692,7 +800,7 @@ mod tests {
         let (mut chunk, mask) = cave_chunk();
         let mut world = Decorating {
             chunk: &mut chunk,
-            mask: &mask,
+            cave_air: &mask,
         };
         column(&mut world, &mut Rng::new(2), (8, 0, 8), &|_, _, _| {
             Rock::Basalt
@@ -700,7 +808,7 @@ mod tests {
         for y in 0..10 {
             assert_eq!(
                 at(&chunk, (8, y, 8)),
-                TerrainBlock::Rock(Rock::Basalt, RockForm::Raw),
+                TerrainBlock::Rock(Rock::Basalt, RockForm::Hardened),
                 "y {y}"
             );
         }
@@ -717,7 +825,7 @@ mod tests {
         let (mut chunk, mask) = cave_chunk();
         let mut world = Decorating {
             chunk: &mut chunk,
-            mask: &mask,
+            cave_air: &mask,
         };
         column(&mut world, &mut Rng::new(2), (8, 4, 8), &|_, _, _| {
             Rock::Basalt
@@ -730,7 +838,7 @@ mod tests {
         let (mut chunk, mask) = cave_chunk();
         let mut world = Decorating {
             chunk: &mut chunk,
-            mask: &mask,
+            cave_air: &mask,
         };
         CALCITE.place(&mut world, &mut Rng::new(3), (8, 5, 8));
         let mut spikes = 0;
@@ -771,6 +879,7 @@ mod tests {
                     decorations.place(
                         &mut chunk,
                         &mask,
+                        &mask,
                         cx,
                         0,
                         &|_, _, _| Rock::Granite,
@@ -799,6 +908,7 @@ mod tests {
         let (mut chunk, mask) = cave_chunk();
         decorations.place(
             &mut chunk,
+            &mask,
             &mask,
             3,
             4,

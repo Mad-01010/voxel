@@ -1,32 +1,43 @@
-//! A chunk plus a one-cell border of its neighbours: everything the mesher needs
+//! Some or all of a chunk plus a one-cell border round it: everything the mesher needs
 //! to read, copied out of the world so a meshing job owns it outright.
 //! Depends on chunk only: no World, no mesh, no wgpu.
 
-use worldgen::surface::ColumnClimate;
+use worldgen::{fluid::Fluid, surface::ColumnClimate};
 
-use crate::world::chunk::{BlockId, CHUNK_X, CHUNK_Y, CHUNK_Z};
+use crate::blocks::BlockId;
+use crate::meshing::SectionMask;
+use crate::world::chunk::{CHUNK_X, CHUNK_Z};
+use crate::world::visibility::SECTION_HEIGHT;
 
 /// Cells along x in the padded copy: the chunk plus one border cell on each side.
 const PX: usize = CHUNK_X + 2;
-/// Cells along y in the padded copy: the chunk plus one border cell on each side.
-const PY: usize = CHUNK_Y + 2;
 /// Cells along z in the padded copy: the chunk plus one border cell on each side.
 const PZ: usize = CHUNK_Z + 2;
 
-/// A copy of one chunk and the one-cell border around it: its blocks, block light and
-/// sky light, and the climate of each column (which colours grass and leaves).
+/// A copy of one chunk and the one-cell border around it: its blocks, the water its
+/// cells hold alongside their blocks, block light and sky light, and the climate of each
+/// column (which colours grass and leaves).
 ///
 /// The border is what lets the mesher decide about faces, ambient occlusion and light
 /// at a chunk's edge without reaching into the world. Cells the world couldn't fill
 /// in (an unloaded neighbour) stay as air, with no light.
 ///
 /// Coordinates run -1..=CHUNK_X (and likewise for y and z): -1 and CHUNK_X are the
-/// neighbours' border cells, 0..CHUNK_X is the chunk itself. Every access outside
-/// that range panics.
+/// neighbours' border cells, 0..CHUNK_X is the chunk itself. A copy made for some of the
+/// sections ([`MeshInput::for_sections`]) only has their layers and the one above and
+/// below ([`MeshInput::layers`]). Every access outside that range panics.
 #[derive(Clone)]
 pub struct MeshInput {
+    /// The lowest y in the copy.
+    first_y: isize,
+    /// How many layers it has.
+    height: usize,
     /// The block in each cell.
     blocks: Vec<BlockId>,
+    /// The water each cell holds alongside its block (a waterlogged plant), or `None`.
+    /// Plain water is in `blocks`, not here. Empty, allocating nothing, until a cell is
+    /// given some: most chunks and their borders have none.
+    held: Vec<Option<Fluid>>,
     /// Block light of each cell, 0..=15.
     light: Vec<u8>,
     /// Sky light of each cell, 0..=15.
@@ -36,21 +47,62 @@ pub struct MeshInput {
     /// Where the chunk is: the world position of its cell (0, 0, 0), in blocks. For
     /// whatever is picked by position, so it doesn't repeat from chunk to chunk.
     origin: [i32; 3],
+    /// How far through the year it is, 0 (the start of January) to 1: plants are drawn
+    /// at the stage of their life they're in then.
+    time_of_year: f32,
 }
 
 impl MeshInput {
-    /// Creates a copy with every cell air and dark in both channels.
+    /// Creates a copy of a whole chunk with every cell air and dark in both channels.
+    #[cfg(test)]
     pub fn new() -> Self {
+        Self::for_sections(crate::meshing::ALL_SECTIONS)
+    }
+
+    /// Creates a copy with room for some of a chunk's sections, and all between them, with
+    /// every cell air and dark in both channels.
+    ///
+    /// * `sections`: The sections: at least one.
+    pub fn for_sections(sections: SectionMask) -> Self {
+        debug_assert!(sections != 0);
+        // The set's lowest and highest bits are its lowest and highest sections.
+        let (lowest, past) = (sections.trailing_zeros(), sections.ilog2() + 1);
+        let first_y = lowest as isize * SECTION_HEIGHT as isize - 1;
+        let height = (past - lowest) as usize * SECTION_HEIGHT + 2;
+        let cells = PX * height * PZ;
         Self {
-            blocks: vec![BlockId::Air; PX * PY * PZ],
-            light: vec![0; PX * PY * PZ],
-            sky: vec![0; PX * PY * PZ],
+            first_y,
+            height,
+            blocks: vec![BlockId::Air; cells],
+            held: Vec::new(),
+            light: vec![0; cells],
+            sky: vec![0; cells],
             climates: vec![ColumnClimate::MILD; PX * PZ],
             origin: [0; 3],
+            time_of_year: 0.5,
         }
     }
 
+    /// The y values in the copy, the border included.
+    pub fn layers(&self) -> std::ops::Range<isize> {
+        self.first_y..self.first_y + self.height as isize
+    }
+
+    /// How far through the year it is, 0 (the start of January) to 1, for the plants.
+    /// Midsummer (0.5) until set.
+    pub fn time_of_year(&self) -> f32 {
+        self.time_of_year
+    }
+
+    /// Sets the time of year the plants are drawn at.
+    ///
+    /// * `time_of_year`: 0 (the start of January) to 1.
+    pub fn set_time_of_year(&mut self, time_of_year: f32) {
+        self.time_of_year = time_of_year;
+    }
+
     /// The world position of the chunk's cell (0, 0, 0), in blocks.
+    #[cfg(test)]
     pub fn origin(&self) -> [i32; 3] {
         self.origin
     }
@@ -136,6 +188,7 @@ impl MeshInput {
             temperature: blend(|c| c.temperature),
             rainfall: blend(|c| c.rainfall),
             rain_variance: blend(|c| c.rain_variance),
+            base_groundwater: blend(|c| c.base_groundwater),
         }
     }
 
@@ -151,15 +204,19 @@ impl MeshInput {
     /// Panics if the position is outside the border. Reading further out than one
     /// cell is a bug in the mesher, not a normal case, so it's loud rather than
     /// quietly wrong.
-    fn index(x: isize, y: isize, z: isize) -> usize {
+    fn index(&self, x: isize, y: isize, z: isize) -> usize {
         assert!(
             (-1..=CHUNK_X as isize).contains(&x)
-                && (-1..=CHUNK_Y as isize).contains(&y)
+                && self.layers().contains(&y)
                 && (-1..=CHUNK_Z as isize).contains(&z),
             "mesh input read outside the border: ({x}, {y}, {z})"
         );
-        let (x, y, z) = ((x + 1) as usize, (y + 1) as usize, (z + 1) as usize);
-        x + PX * (y + PY * z)
+        let (x, y, z) = (
+            (x + 1) as usize,
+            (y - self.first_y) as usize,
+            (z + 1) as usize,
+        );
+        x + PX * (y + self.height * z)
     }
 
     /// The block at a position.
@@ -170,7 +227,54 @@ impl MeshInput {
     ///
     /// Panics if the position is outside the border.
     pub fn block(&self, x: isize, y: isize, z: isize) -> BlockId {
-        self.blocks[Self::index(x, y, z)]
+        self.blocks[self.index(x, y, z)]
+    }
+
+    /// The water a cell holds alongside its block (see `Chunk::fluid`): `None` for
+    /// plain water, which is the cell's block.
+    ///
+    /// * `x`, `y`, `z`: The position, from -1 up to and including the chunk size.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the position is outside the border.
+    pub fn held_fluid(&self, x: isize, y: isize, z: isize) -> Option<Fluid> {
+        let i = self.index(x, y, z);
+        self.held.get(i).copied().flatten()
+    }
+
+    /// The water in a cell, whether it's plain water or water held by its block.
+    ///
+    /// * `x`, `y`, `z`: The position, from -1 up to and including the chunk size.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the position is outside the border.
+    pub fn fluid(&self, x: isize, y: isize, z: isize) -> Option<Fluid> {
+        match self.block(x, y, z) {
+            BlockId::Water(fluid) | BlockId::FlowingWater(fluid, _) => Some(fluid),
+            _ => self.held_fluid(x, y, z),
+        }
+    }
+
+    /// Sets the water a cell holds alongside its block. The first `Some` allocates the
+    /// array for the whole input.
+    ///
+    /// * `x`, `y`, `z`: The position, from -1 up to and including the chunk size.
+    /// * `fluid`: The water, or `None`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the position is outside the border.
+    pub fn set_held_fluid(&mut self, x: isize, y: isize, z: isize, fluid: Option<Fluid>) {
+        let i = self.index(x, y, z);
+        if self.held.is_empty() {
+            if fluid.is_none() {
+                return;
+            }
+            self.held = vec![None; self.blocks.len()];
+        }
+        self.held[i] = fluid;
     }
 
     /// The block light at a position.
@@ -181,7 +285,7 @@ impl MeshInput {
     ///
     /// Panics if the position is outside the border.
     pub fn light(&self, x: isize, y: isize, z: isize) -> u8 {
-        self.light[Self::index(x, y, z)]
+        self.light[self.index(x, y, z)]
     }
 
     /// The sky light at a position.
@@ -192,7 +296,7 @@ impl MeshInput {
     ///
     /// Panics if the position is outside the border.
     pub fn sky(&self, x: isize, y: isize, z: isize) -> u8 {
-        self.sky[Self::index(x, y, z)]
+        self.sky[self.index(x, y, z)]
     }
 
     /// Sets a cell's block and block light. Sky light is set separately with `set_sky`
@@ -206,7 +310,7 @@ impl MeshInput {
     ///
     /// Panics if the position is outside the border.
     pub fn set(&mut self, x: isize, y: isize, z: isize, block: BlockId, light: u8) {
-        let i = Self::index(x, y, z);
+        let i = self.index(x, y, z);
         self.blocks[i] = block;
         self.light[i] = light;
     }
@@ -220,11 +324,12 @@ impl MeshInput {
     ///
     /// Panics if the position is outside the border.
     pub fn set_sky(&mut self, x: isize, y: isize, z: isize, level: u8) {
-        let i = Self::index(x, y, z);
+        let i = self.index(x, y, z);
         self.sky[i] = level;
     }
 }
 
+#[cfg(test)]
 impl Default for MeshInput {
     fn default() -> Self {
         Self::new()
@@ -233,6 +338,7 @@ impl Default for MeshInput {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::world::chunk::CHUNK_Y;
     use std::panic::catch_unwind;
 
     const MAX_X: isize = CHUNK_X as isize;
@@ -252,12 +358,13 @@ mod tests {
     fn every_cell_has_its_own_slot() {
         // A wrong stride (CHUNK_X where PX belongs, say) makes two cells share a slot
         // or runs past the end; this catches both, for every cell including the border.
-        let len = PX * PY * PZ;
+        let whole = MeshInput::new();
+        let len = PX * (CHUNK_Y + 2) * PZ;
         let mut seen = vec![false; len];
         for z in -1..=MAX_Z {
             for y in -1..=MAX_Y {
                 for x in -1..=MAX_X {
-                    let slot = MeshInput::index(x, y, z);
+                    let slot = whole.index(x, y, z);
                     assert!(slot < len, "({x}, {y}, {z}) -> {slot} is past the end");
                     assert!(!seen[slot], "({x}, {y}, {z}) -> {slot} is already taken");
                     seen[slot] = true;
@@ -268,25 +375,28 @@ mod tests {
 
     #[test]
     fn the_near_and_far_border_corners_are_the_first_and_last_slots() {
-        assert_eq!(MeshInput::index(-1, -1, -1), 0);
-        assert_eq!(MeshInput::index(MAX_X, MAX_Y, MAX_Z), PX * PY * PZ - 1);
+        assert_eq!(MeshInput::new().index(-1, -1, -1), 0);
+        assert_eq!(
+            MeshInput::new().index(MAX_X, MAX_Y, MAX_Z),
+            PX * (CHUNK_Y + 2) * PZ - 1
+        );
     }
 
     #[test]
     fn border_and_interior_cells_round_trip_without_aliasing() {
         let mut i = MeshInput::new();
         i.set(-1, -1, -1, BlockId::Stone, 3);
-        i.set(MAX_X, MAX_Y, MAX_Z, BlockId::Dirt, 9);
-        i.set(0, 0, 0, BlockId::Grass, 15);
+        i.set(MAX_X, MAX_Y, MAX_Z, BlockId::DIRT, 9);
+        i.set(0, 0, 0, BlockId::GRASS, 15);
         assert_eq!(
             (i.block(-1, -1, -1), i.light(-1, -1, -1)),
             (BlockId::Stone, 3)
         );
         assert_eq!(
             (i.block(MAX_X, MAX_Y, MAX_Z), i.light(MAX_X, MAX_Y, MAX_Z)),
-            (BlockId::Dirt, 9)
+            (BlockId::DIRT, 9)
         );
-        assert_eq!((i.block(0, 0, 0), i.light(0, 0, 0)), (BlockId::Grass, 15));
+        assert_eq!((i.block(0, 0, 0), i.light(0, 0, 0)), (BlockId::GRASS, 15));
         assert_eq!(i.block(1, 0, 0), BlockId::Air); // neighbours untouched
         assert_eq!(i.light(0, 0, 1), 0);
     }
@@ -351,12 +461,38 @@ mod tests {
     }
 
     #[test]
+    fn held_water_is_kept_apart_from_the_block_and_allocated_only_when_needed() {
+        let mut i = MeshInput::new();
+        assert!(i.held.is_empty());
+        i.set_held_fluid(0, 0, 0, None);
+        assert!(i.held.is_empty(), "no water, no array");
+        i.set(3, 4, 5, BlockId::TallGrass, 0);
+        i.set_held_fluid(3, 4, 5, Some(Fluid::Salt));
+        i.set_held_fluid(MAX_X, MAX_Y, MAX_Z, Some(Fluid::Fresh));
+        assert_eq!(i.block(3, 4, 5), BlockId::TallGrass);
+        assert_eq!(i.held_fluid(3, 4, 5), Some(Fluid::Salt));
+        assert_eq!(i.fluid(3, 4, 5), Some(Fluid::Salt));
+        assert_eq!(i.held_fluid(MAX_X, MAX_Y, MAX_Z), Some(Fluid::Fresh));
+        assert_eq!(i.held_fluid(4, 3, 5), None);
+    }
+
+    #[test]
+    fn plain_water_is_a_fluid_but_not_held() {
+        let mut i = MeshInput::new();
+        i.set(1, 1, 1, BlockId::Water(Fluid::Spring), 0);
+        assert_eq!(i.fluid(1, 1, 1), Some(Fluid::Spring));
+        assert_eq!(i.held_fluid(1, 1, 1), None);
+        assert_eq!(i.fluid(1, 2, 1), None);
+    }
+
+    #[test]
     fn climates_blend_between_column_centres() {
         let mut i = MeshInput::new();
         let at = |t: f32| ColumnClimate {
             temperature: t,
             rainfall: 100.0,
             rain_variance: 0.0,
+            base_groundwater: 0.0,
         };
         for z in -1..=MAX_Z {
             for x in -1..=MAX_X {
@@ -381,5 +517,20 @@ mod tests {
     #[should_panic(expected = "mesh input read outside the border")]
     fn the_panic_says_what_went_wrong() {
         MeshInput::new().block(0, MAX_Y + 1, 0);
+    }
+
+    #[test]
+    fn a_copy_for_some_sections_has_their_layers_and_one_either_side() {
+        let mut i = MeshInput::for_sections(0b1010);
+        assert_eq!(i.layers(), 15..65); // sections 1 to 3: y 16 to 63
+        i.set(3, 15, 4, BlockId::Stone, 7);
+        i.set(16, 64, 16, BlockId::Lamp, 2);
+        assert_eq!(i.block(3, 15, 4), BlockId::Stone);
+        assert_eq!(
+            (i.block(16, 64, 16), i.light(16, 64, 16)),
+            (BlockId::Lamp, 2)
+        );
+        assert!(catch_unwind(|| MeshInput::for_sections(0b1010).block(0, 14, 0)).is_err());
+        assert!(catch_unwind(|| MeshInput::for_sections(0b1010).block(0, 65, 0)).is_err());
     }
 }

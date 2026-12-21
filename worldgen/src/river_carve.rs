@@ -17,17 +17,19 @@
 //! Every river bed sits a few blocks under sea level, so the water that already fills
 //! everything below y = 63 fills the channels too: rivers need no water level of their own.
 //!
-//! **Not here yet.** TFC's rivers also carve in 3D (undercut canyon walls, rivers running
-//! through caves under mountains). That waits for the 3D density pass, with caves.
+//! Rivers also carve in 3D, under the height that gives: [`RiverCarving`] is the undercut walls
+//! of slot canyons and the tunnels through mountains, which [`crate::hollow`] adds to everything
+//! else that hollows the ground out. A tunnel's water flows like the rest of its river.
 //!
 //! From TFC's `MidpointFractal`, `RiverHelpers`, `RiverEdge`, `RiverBlendType`, `RiverNoise`
 //! and `ChunkHeightFiller.sampleRiverEdge`.
 
 use crate::{
     biome::Biome,
-    biome_noise::{SEA_LEVEL, clamped_map, map, simplex},
+    biome_noise::{SEA_LEVEL, clamped_map, jf, map, simplex},
     blend::BiomeWeights,
-    noise::Noise2D,
+    flow::Flow,
+    noise::{Noise2D, OpenSimplex2D},
     region::{
         MAX_WIDTH, MIN_WIDTH, RIVER_LENGTH, RegionGenerator,
         units::{GRID_WIDTH_IN_BLOCKS, block_to_grid},
@@ -148,12 +150,34 @@ impl MidpointFractal {
             .map(|pair| distance_to_segment_sq(pair[0], pair[1], p))
             .fold(f64::MAX, f64::min)
     }
+
+    /// Which way the river flows past `p` (TFC's `calculateFlow`): the direction of the
+    /// nearest piece of the fractal, source to drain (the first, if two are as near),
+    /// snapped to one of sixteen.
+    ///
+    /// * `p`: The point, in grid units.
+    pub fn flow_at(&self, p: (f64, f64)) -> Flow {
+        let mut nearest = (f64::MAX, (self.points[0], self.points[1]));
+        for pair in self.points.windows(2) {
+            let d = distance_to_segment_sq(pair[0], pair[1], p);
+            if d < nearest.0 {
+                nearest = (d, (pair[0], pair[1]));
+            }
+        }
+        let (source, drain) = nearest.1;
+        // The angle of (x, -z): north (-z) is anticlockwise from east, as `Flow` counts.
+        Flow::from_angle((-(drain.1 - source.1)).atan2(drain.0 - source.0))
+    }
 }
 
 // ---- finding the nearest river ----
 
 /// Only rivers this close (in blocks) affect a column.
 pub const RIVER_REACH_IN_BLOCKS: f64 = 50.0;
+
+/// How near a river's middle a flow sample must be to flow, as a normalised squared
+/// distance ([`RiverInfo::norm_dist_sq`]): about half the river's width.
+pub const FLOWING_NORM_DIST_SQ: f64 = 0.28;
 
 /// The nearest river to a column (TFC's `RiverInfo`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -162,6 +186,8 @@ pub struct RiverInfo {
     pub dist_sq: f64,
     /// The river's width there, squared, in blocks².
     pub width_sq: f64,
+    /// Which way the river flows there ([`MidpointFractal::flow_at`]).
+    pub flow: Flow,
 }
 
 impl RiverInfo {
@@ -228,8 +254,25 @@ impl ChunkRivers {
     /// the chunk's reach. Each segment is then tested against the chunk as a whole, and
     /// only wiggled for real if it could reach.
     pub fn gather(generator: &RegionGenerator, seed: u64, min_x: i32, min_z: i32) -> Self {
+        Self::gather_within(generator, seed, min_x, min_z, RIVER_REACH_IN_BLOCKS)
+    }
+
+    /// As [`ChunkRivers::gather`], but for columns further from the chunk to be asked about.
+    ///
+    /// * `generator`: The regions.
+    /// * `seed`: The world seed.
+    /// * `min_x`, `min_z`: The chunk's minimum corner, in blocks.
+    /// * `reach`: How near the chunk a river must come, in blocks.
+    pub fn gather_within(
+        generator: &RegionGenerator,
+        seed: u64,
+        min_x: i32,
+        min_z: i32,
+        reach: f64,
+    ) -> Self {
         const WIDTH: i32 = 16;
-        let reach = RIVER_REACH_IN_BLOCKS.ceil() as i32;
+        let within = reach;
+        let reach = reach.ceil() as i32;
         let margin = (RIVER_LENGTH * (0.5 + encompassing_range(BISECTIONS))).ceil() as i32 + 1;
         let (gx0, gz0) = (
             block_to_grid(min_x - reach) - margin,
@@ -254,7 +297,7 @@ impl ChunkRivers {
         // The chunk's centre, and how far a river can be from it and still reach a column.
         let grid = GRID_WIDTH_IN_BLOCKS as f64;
         let centre = ((min_x as f64 + 8.0) / grid, (min_z as f64 + 8.0) / grid);
-        let within = (RIVER_REACH_IN_BLOCKS + 8.0 * 2f64.sqrt()) / grid;
+        let within = (within + 8.0 * 2f64.sqrt()) / grid;
         let straight_reach = encompassing_range(BISECTIONS);
 
         let mut rivers = Vec::new();
@@ -286,6 +329,26 @@ impl ChunkRivers {
             }
         }
         Self { rivers }
+    }
+
+    /// Whether there are no rivers near the chunk at all.
+    pub fn is_empty(&self) -> bool {
+        self.rivers.is_empty()
+    }
+
+    /// Whether any river's middle is within some distance of a column (TFC's
+    /// `MidpointFractal.intersect`), however wide it is.
+    ///
+    /// * `x`, `z`: The column, in blocks.
+    /// * `reach`: The distance, in blocks.
+    pub fn any_within(&self, x: i32, z: i32, reach: f64) -> bool {
+        let grid = GRID_WIDTH_IN_BLOCKS as f64;
+        let p = (x as f64 / grid, z as f64 / grid);
+        let reach = reach / grid;
+        self.rivers.iter().any(|river| {
+            river.fractal.maybe_intersect(p, reach)
+                && river.fractal.intersect_distance(p) <= reach * reach
+        })
     }
 
     /// The nearest river to block column `(x, z)`, if any is within reach
@@ -325,7 +388,37 @@ impl ChunkRivers {
         best.map(|(river, dist_sq)| RiverInfo {
             dist_sq: dist_sq * grid * grid,
             width_sq: river.width_sq_at(p),
+            flow: river.fractal.flow_at(p),
         })
+    }
+
+    /// Which way the river flows at block column `(x, z)`, as TFC fills river water
+    /// (`ChunkNoiseFiller.sampleRiverData` and `calculateFlowAt`): the flow is sampled
+    /// every four blocks (at columns whose x and z are multiples of 4), where the
+    /// nearest river's middle is close ([`FLOWING_NORM_DIST_SQ`]), none elsewhere, and
+    /// blended between the four samples around the column ([`Flow::lerp4`]).
+    ///
+    /// It goes by the block grid alone, so it's the same whichever chunk asks; but the
+    /// four samples must be in reach of this chunk's rivers, so the column should be in
+    /// the chunk or next to it.
+    ///
+    /// * `x`, `z`: The column, in blocks.
+    pub fn flow_at(&self, x: i32, z: i32) -> Flow {
+        let sample = |qx: i32, qz: i32| {
+            self.info_at(4 * qx, 4 * qz)
+                .filter(|info| info.norm_dist_sq() < FLOWING_NORM_DIST_SQ)
+                .map_or(Flow::None, |info| info.flow)
+        };
+        let (qx, qz) = (x.div_euclid(4), z.div_euclid(4));
+        let (dx, dz) = (x.rem_euclid(4) as f32 / 4.0, z.rem_euclid(4) as f32 / 4.0);
+        Flow::lerp4(
+            sample(qx, qz),
+            sample(qx + 1, qz),
+            sample(qx, qz + 1),
+            sample(qx + 1, qz + 1),
+            dx,
+            dz,
+        )
     }
 }
 
@@ -348,14 +441,14 @@ pub enum RiverBlend {
     WideDeep,
     /// Tall, smooth V-shaped valleys.
     Canyon,
-    /// Slot canyons (their undercut walls are 3D, not here yet).
+    /// Slot canyons, with undercut walls ([`RiverCarving::SlotCanyon`]).
     TallCanyon,
     /// One line of cliffs with steep slopes above and below.
     Talus,
     /// Stair-stepped canyon walls, like the Grand Canyon.
     Terraces,
-    /// Underground rivers in mountains (the tunnels are 3D, not here yet: the river ends
-    /// where the mountain starts).
+    /// Underground rivers in mountains: the height is left alone, and the river runs on in a
+    /// tunnel ([`RiverCarving::Tunnel`]).
     Cave,
 }
 
@@ -497,6 +590,8 @@ pub struct RiverNoises {
     terrace_cliff_base: Box<dyn Noise2D>,
     cave_centre: Box<dyn Noise2D>,
     cave_height: Box<dyn Noise2D>,
+    /// Hollows out slot canyons' walls, in 3D.
+    canyon_walls: OpenSimplex2D,
 }
 
 impl RiverNoises {
@@ -536,6 +631,11 @@ impl RiverNoises {
                 .scaled(SEA_LEVEL - 3.0, SEA_LEVEL + 3.0)
                 .boxed(),
             cave_height: s(15).octaves(4).spread(0.15).scaled(8.0, 14.0).boxed(),
+            canyon_walls: s(16)
+                .improved_xz()
+                .octaves(2)
+                .spread(jf(0.1))
+                .scaled(0.0, 3.0),
         }
     }
 
@@ -696,6 +796,236 @@ impl RiverNoises {
             .filter(|&(_, w)| w > 0.0)
             .map(|(&blend, w)| w * self.height(blend, info, x, z, height, w))
             .sum()
+    }
+}
+
+/// How high over the water a river's way through is kept clear, at least: room for a boat.
+const HEADROOM: f64 = 2.0;
+
+/// How one kind of river valley opens a column in 3D (each `RiverNoise` sampler's `noise`):
+/// what its height alone can't say.
+pub enum RiverCarving<'a> {
+    /// Nothing of its own: biomes with no river valleys, which let everything else through.
+    None,
+    /// The smooth valleys: solid over the bed, so a cenote can't undermine the bank from the side.
+    Valley {
+        /// The y of the bed, or of the valley's side.
+        bed: f64,
+        /// The bed must be under this for the river's way to be kept clear.
+        clear_under: f64,
+    },
+    /// Slot canyons: walls hollowed out by a 3D noise, up to 35 over the water.
+    SlotCanyon {
+        /// The y of the bed, or of the canyon's side.
+        bed: f64,
+        /// How far from the river's middle: the noise is all at 0 and gone at 1.
+        distance: f64,
+        /// The noise, 0 to 3.
+        walls: &'a OpenSimplex2D,
+        /// The column, in blocks.
+        x: f64,
+        z: f64,
+    },
+    /// Tunnels through mountains, and their mouths.
+    Tunnel {
+        /// The y of the canyon's bed outside.
+        bed: f64,
+        /// How far from the river's middle: 0 there, 1 past the tunnel's walls.
+        distance: f64,
+        /// How much of the column is mountain: the tunnel starts at 0.25, and is whole from 0.5.
+        weight: f64,
+        /// The y of the tunnel's middle: the same as the water's, or near.
+        centre: f64,
+        /// How far it reaches up and down from there.
+        reach: f64,
+    },
+}
+
+impl RiverCarving<'_> {
+    /// How open a cell is: over 0.4 is open, 0 is rock.
+    ///
+    /// * `y`: Its height (TFC y).
+    /// * `others`: How open the biomes, shores and volcanoes have it.
+    pub fn noise(&self, y: i32, others: f64) -> f64 {
+        let fy = f64::from(y);
+        // A roof over the water as high as the bed is deep. It matters where the ground ends up
+        // higher than this valley's bed: at the edge of another biome, or under a volcano.
+        let way_through = |bed: f64, clear_under: f64| {
+            bed < clear_under && fy > bed && fy < SEA_LEVEL + HEADROOM + (SEA_LEVEL - bed)
+        };
+        match *self {
+            RiverCarving::None => others,
+            RiverCarving::Valley { bed, clear_under } => {
+                if way_through(bed, clear_under) {
+                    1.0
+                } else if fy > bed {
+                    0.0
+                } else {
+                    others
+                }
+            }
+            RiverCarving::SlotCanyon {
+                bed,
+                distance,
+                walls,
+                x,
+                z,
+            } => {
+                if way_through(bed, SEA_LEVEL) {
+                    return 1.0;
+                }
+                if distance >= 1.0 {
+                    return others;
+                }
+                // Fading in from 8 under the water and out from 20 to 35 over it.
+                let over = fy - SEA_LEVEL;
+                let fade = if over > 35.0 || over <= -8.0 {
+                    0.0
+                } else if over > 20.0 {
+                    1.0 - (over - 20.0) / 15.0
+                } else if over > 0.0 {
+                    1.0
+                } else {
+                    (over + 8.0) / 8.0
+                };
+                let hollowed = if fade > 0.0 {
+                    fade * walls.get_3d(x, fy, z)
+                } else {
+                    0.0
+                };
+                lerp(distance, hollowed, others)
+            }
+            RiverCarving::Tunnel {
+                bed,
+                distance,
+                weight,
+                centre,
+                reach,
+            } => {
+                if way_through(bed, SEA_LEVEL) {
+                    return 1.0;
+                }
+                let mut off = (fy - centre) / reach;
+                if off > 0.0 {
+                    // The roof rises towards the mouth.
+                    off *= weight * weight;
+                }
+                let tunnel = (1.0 - off * off).max(0.0);
+                lerp(distance, tunnel, others) * clamped_map(weight, 0.5, 0.25, 1.0, 0.0)
+            }
+        }
+    }
+
+    /// A y under which it opens nothing of its own, or `None` if it opens nothing anywhere.
+    pub fn lowest(&self) -> Option<i32> {
+        let way_through = |bed: f64, clear_under: f64| (bed < clear_under).then_some(bed);
+        let lowest = match *self {
+            RiverCarving::None => None,
+            RiverCarving::Valley { bed, clear_under } => way_through(bed, clear_under),
+            RiverCarving::SlotCanyon { bed, distance, .. } => {
+                let walls = (distance < 1.0).then_some(SEA_LEVEL - 8.0);
+                [way_through(bed, SEA_LEVEL), walls]
+                    .into_iter()
+                    .flatten()
+                    .reduce(f64::min)
+            }
+            RiverCarving::Tunnel {
+                bed,
+                distance,
+                weight,
+                centre,
+                reach,
+            } => {
+                let tunnel = (distance < 1.0 && weight > 0.25).then_some(centre - reach);
+                [way_through(bed, SEA_LEVEL), tunnel]
+                    .into_iter()
+                    .flatten()
+                    .reduce(f64::min)
+            }
+        };
+        lowest.map(|y| y.floor() as i32)
+    }
+}
+
+impl RiverNoises {
+    /// What each kind of river valley in a column opens under its ground.
+    ///
+    /// * `weights`: The column's biome weights.
+    /// * `info`: The nearest river.
+    /// * `x`, `z`: The column, in blocks.
+    /// * `height`: Its height before rivers.
+    ///
+    /// Returns them with their weights: they add up to 1.
+    pub fn carvings(
+        &self,
+        weights: &BiomeWeights,
+        info: &RiverInfo,
+        x: i32,
+        z: i32,
+        height: f64,
+    ) -> Vec<(f64, RiverCarving<'_>)> {
+        let mut by_type = [0.0; RiverBlend::ALL.len()];
+        for (biome, weight) in weights.iter() {
+            by_type[river_blend(biome) as usize] += weight;
+        }
+        RiverBlend::ALL
+            .iter()
+            .zip(by_type)
+            .filter(|&(_, w)| w > 0.0)
+            .map(|(&blend, w)| (w, self.carving(blend, info, x, z, height, w)))
+            .collect()
+    }
+
+    /// What one kind of river valley opens under a column.
+    ///
+    /// * `blend`: The kind.
+    /// * `info`: The nearest river.
+    /// * `x`, `z`: The column, in blocks.
+    /// * `height`: Its height before rivers.
+    /// * `this_weight`: The column's total weight of biomes with this kind.
+    pub fn carving(
+        &self,
+        blend: RiverBlend,
+        info: &RiverInfo,
+        x: i32,
+        z: i32,
+        height: f64,
+        this_weight: f64,
+    ) -> RiverCarving<'_> {
+        let (fx, fz) = (f64::from(x), f64::from(z));
+        let nd = info.norm_dist_sq();
+        let bed = || self.height(blend, info, x, z, height, this_weight);
+        match blend {
+            RiverBlend::None => RiverCarving::None,
+            RiverBlend::TallCanyon => {
+                let distance = nd * 1.3 + self.canyon_dist.get(fx, fz);
+                // Wide rivers hollow less of their walls, so less is left hanging.
+                let narrowed = distance * clamped_map(info.width_sq, 144.0, 324.0, 0.7, 1.1);
+                RiverCarving::SlotCanyon {
+                    bed: bed(),
+                    distance: narrowed.max(0.0),
+                    walls: &self.canyon_walls,
+                    x: fx,
+                    z: fz,
+                }
+            }
+            RiverBlend::Cave => RiverCarving::Tunnel {
+                bed: 55.0 + nd * 1.3 * 16.0,
+                distance: (nd * 1.3 - 0.1).clamp(0.0, 1.0),
+                weight: this_weight,
+                centre: self.cave_centre.get(fx, fz),
+                reach: self.cave_height.get(fx, fz),
+            },
+            // Floodplains' shallows are left alone, or they'd be wide, flat caves.
+            RiverBlend::Floodplain => RiverCarving::Valley {
+                bed: bed(),
+                clear_under: SEA_LEVEL - 2.5,
+            },
+            _ => RiverCarving::Valley {
+                bed: bed(),
+                clear_under: SEA_LEVEL,
+            },
+        }
     }
 }
 
@@ -873,6 +1203,7 @@ mod tests {
         RiverInfo {
             dist_sq: norm_dist_sq * width * width,
             width_sq: width * width,
+            flow: Flow::E,
         }
     }
 

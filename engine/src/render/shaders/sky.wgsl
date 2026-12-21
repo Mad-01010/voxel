@@ -2,7 +2,8 @@ struct Sky {
     inv_view_proj: mat4x4<f32>,
     // xyz = unit direction to the sun, w = daylight (0..1).
     sun: vec4<f32>,
-    // xyz = sky colour straight up, linear RGB. w unused.
+    // xyz = sky colour straight up, linear RGB. w = how clear it is (0..1): clouds hide the
+    // sun, moon and stars.
     zenith: vec4<f32>,
     // xyz = sky colour at the horizon, linear RGB. w unused.
     horizon: vec4<f32>,
@@ -195,16 +196,17 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let sun = sky.sun.xyz;
 
     var colour = sky_gradient(dir);
-    colour += horizon_glow(dir);
-    colour += vec3<f32>(stars(dir));
+    let clear = sky.zenith.w;
+    colour += horizon_glow(dir) * clear;
+    colour += vec3<f32>(stars(dir)) * clear;
 
     // The sun and moon images are opaque, so they replace the sky where they are,
     // instead of being added to it (which would wash them out against a bright sky).
     // The moon is exactly opposite the sun.
     let sun_pixel = textured_disc(sun_texture, dir, sun, SUN_SIZE);
-    colour += sun_pixel.rgb * sun_pixel.a;
+    colour += sun_pixel.rgb * sun_pixel.a * clear;
 
     let moon_pixel = textured_disc(moon_texture, dir, -sun, MOON_SIZE);
-    colour += moon_pixel.rgb * moon_pixel.a;
+    colour += moon_pixel.rgb * moon_pixel.a * clear;
     return vec4<f32>(colour, 1.0);
 }

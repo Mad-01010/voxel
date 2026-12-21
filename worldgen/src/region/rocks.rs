@@ -82,7 +82,10 @@ mod tests {
     use crate::cellular::Cell;
     use crate::region::{HotspotAge, Ocean, Point, Task, Terrain};
 
-    fn region_with(points: &[((i32, i32), fn(&mut Point))]) -> Region {
+    /// Sets up one point of a test region.
+    type PointSetup = fn(&mut Point);
+
+    fn region_with(points: &[((i32, i32), PointSetup)]) -> Region {
         let cell = Cell {
             centre: (0.0, 0.0),
             neighbour_centre: (1.0, 0.0),

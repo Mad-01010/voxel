@@ -20,13 +20,30 @@ fn colour(block: T) -> [u8; 3] {
     match block {
         T::Air => [255, 0, 255],
         T::Stone => [130, 130, 130],
-        T::Dirt => [120, 90, 60],
-        T::Grass => [90, 150, 60],
+        T::Soil(block, _) if block.is_grassy() => [90, 150, 60],
+        T::Soil(worldgen::soil::SoilBlock::CoarseDirt, _) => [135, 110, 85],
+        T::Soil(worldgen::soil::SoilBlock::Clay, _) => [150, 150, 165],
+        T::Soil(worldgen::soil::SoilBlock::Mud, _) => [80, 65, 50],
+        // Brown needles and leaf litter.
+        T::Soil(worldgen::soil::SoilBlock::Duff | worldgen::soil::SoilBlock::ClayDuff, _) => {
+            [105, 80, 50]
+        }
+        T::Soil(..) => [120, 90, 60],
+        T::PeatGrass => [60, 110, 45],
+        T::Kaolin(worldgen::soil::Kaolin::Grass) => [95, 155, 65],
+        T::Kaolin(_) => [225, 170, 160],
+        T::Peat => [55, 40, 30],
+        T::PowderSnow => [235, 240, 250],
         T::Sand => [220, 200, 140],
         T::Gravel => [150, 140, 135],
-        T::Water => [50, 100, 200],
+        T::Water(worldgen::fluid::Fluid::Spring) => [90, 200, 210],
+        T::Water(_) => [50, 100, 200],
+        T::Lava => [255, 140, 20],
         T::Snow => [245, 245, 250],
         T::Ice => [170, 210, 240],
+        T::Bamboo(..) => [120, 160, 60],
+        T::HydrothermalVent => [70, 60, 60],
+        T::SeaIce => [205, 225, 245],
         T::YellowSand => [230, 210, 120],
         T::RedSand => [200, 110, 60],
         T::BrownSand => [160, 120, 80],
@@ -41,11 +58,14 @@ fn colour(block: T) -> [u8; 3] {
         T::PinkSandstone => [220, 155, 165],
         T::BlackSandstone => [35, 35, 40],
         T::GreenSandstone => [80, 115, 80],
-        T::Mud => [80, 65, 50],
         T::DryMud => [150, 120, 90],
         T::SaltedEarth => [235, 235, 235],
-        T::Rock(_, RockForm::Raw) => [125, 120, 115],
+        T::Rock(_, RockForm::Raw | RockForm::Hardened) => [125, 120, 115],
         T::Rock(_, RockForm::Gravel) => [150, 140, 135],
+        T::Rock(_, RockForm::Magma) => [190, 60, 20],
+        T::Rock(_, RockForm::Cobble) => [105, 100, 95],
+        T::Rock(_, RockForm::MossyCobble) => [85, 110, 75],
+        T::Rock(_, RockForm::Deposit(_)) => [170, 130, 90],
         T::Rock(_, RockForm::Ore(_)) => [180, 120, 60],
         T::Rock(_, RockForm::Spike(_) | RockForm::Loose(_) | RockForm::MossyLoose(_)) => {
             [128, 128, 128]
@@ -57,7 +77,20 @@ fn colour(block: T) -> [u8; 3] {
         T::FallenLeaves(..) => [150, 100, 40],
         T::Stick(_) | T::Pinecone => [110, 80, 50],
         T::ShortGrass(..) => [90, 150, 60],
-        T::Plant(_) => [200, 120, 170],
+        T::Plant(_) | T::TallPlant(..) => [200, 120, 170],
+        T::Crop(..) => [210, 190, 90],
+        T::BerryBush(..) | T::Cane(..) => [120, 40, 90],
+        T::FruitBranch(..) | T::FruitLeaves(_) | T::Banana(_) => [230, 120, 160],
+        T::ColumnPlant(..) | T::Vines(_) => [60, 140, 60],
+        T::Saguaro(_) | T::SaguaroFruit => [90, 150, 70],
+        T::Krummholz(..) => [55, 85, 50],
+        T::TreeRoots => [80, 64, 40],
+        T::Kelp(..) | T::GiantKelp(_) | T::GiantKelpFlower(..) => [60, 90, 40],
+        T::Creeping(..) | T::Rotatable(..) => [200, 90, 120],
+        T::Groundcover(_) => [190, 170, 140],
+        T::CoralBlock(_) | T::Coral(..) => [240, 110, 140],
+        // Bright, so the few there are stand out.
+        T::SmallOre(_) => [255, 0, 220],
         T::BituminousCoal => [30, 30, 30],
         T::Lignite => [70, 55, 40],
     }
@@ -101,7 +134,7 @@ fn main() {
                     let (x, z) = ((px * step) as usize, (pz * step) as usize);
                     let top = (chunk.height(x, z) - MIN_Y) as usize;
                     let mut c = colour(chunk.get(x, top, z));
-                    if top + 1 < WORLD_HEIGHT && chunk.get(x, top + 1, z) == T::Water {
+                    if top + 1 < WORLD_HEIGHT && chunk.get(x, top + 1, z).is_water() {
                         c = under_water(c);
                     }
                     image.put_pixel(

@@ -20,13 +20,13 @@
 //! - **deep cave**: the same, wider, below y = 48, in 8% of chunks.
 //! - **canyon**: deep narrow ravines from y = 10 to 67, in 1% of chunks.
 //!
-//! Left out: the lava TFC fills the bottom 8 blocks of carvers with (no lava block
-//! yet), and aquifers (caves stay dry; see [`crate::caves`]).
+//! What a carved block becomes (air, water, lava, or still rock) is the aquifers' to say, as
+//! for the noise caves ([`crate::caves::Filling`]).
 
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 use crate::{
-    caves::{CarvingMask, carve},
+    caves::{CarvingMask, Filling, carve},
     fill::{MIN_Y, TerrainChunk, WORLD_HEIGHT},
     rng::Rng,
 };
@@ -75,6 +75,8 @@ struct Carving<'a> {
     chunk: &'a mut TerrainChunk,
     /// Every block carved is marked here.
     mask: &'a mut CarvingMask,
+    /// What each carved block becomes.
+    filling: Filling<'a>,
     chunk_x: i32,
     chunk_z: i32,
     /// How many blocks have been carved.
@@ -138,7 +140,7 @@ impl Carving<'_> {
                         continue;
                     }
                     let (lx, ly, lz) = (lx as usize, (by - MIN_Y) as usize, lz as usize);
-                    if carve(self.chunk, lx, ly, lz) {
+                    if carve(self.chunk, [lx, ly, lz], 0.0, self.filling) {
                         self.mask.set(lx, ly, lz);
                         self.carved += 1;
                     }
@@ -509,16 +511,20 @@ impl Carvers {
     /// For every chunk within [`RANGE`], and every carver in turn: seed an rng from the
     /// world seed, the carver's index and that chunk; if `next_f64() <= probability`, the
     /// carver starts there, and is replayed with the same rng.
+    ///
+    /// * `filling`: What each carved block becomes.
     pub fn carve(
         &self,
         chunk: &mut TerrainChunk,
         mask: &mut CarvingMask,
+        filling: Filling,
         chunk_x: i32,
         chunk_z: i32,
     ) -> usize {
         let mut carving = Carving {
             chunk,
             mask,
+            filling,
             chunk_x,
             chunk_z,
             carved: 0,
@@ -555,6 +561,9 @@ mod tests {
         fill::TerrainBlock,
         rock::{Rock, RockForm},
     };
+
+    /// Caves with no aquifers.
+    const DRY: Filling = &|_, _| Some(TerrainBlock::Air);
 
     fn rock_chunk(height: i32) -> TerrainChunk {
         let mut chunk = TerrainChunk::new();
@@ -599,6 +608,7 @@ mod tests {
         let mut carving = Carving {
             chunk: &mut chunk,
             mask: &mut CarvingMask::new(),
+            filling: DRY,
             chunk_x: 0,
             chunk_z: 0,
             carved: 0,
@@ -621,6 +631,7 @@ mod tests {
         let mut carving = Carving {
             chunk: &mut chunk,
             mask: &mut CarvingMask::new(),
+            filling: DRY,
             chunk_x: 0,
             chunk_z: 0,
             carved: 0,
@@ -646,6 +657,7 @@ mod tests {
         let carving = Carving {
             chunk: &mut chunk,
             mask: &mut CarvingMask::new(),
+            filling: DRY,
             chunk_x: 0,
             chunk_z: 0,
             carved: 0,
@@ -676,6 +688,7 @@ mod tests {
                 let mut carving = Carving {
                     chunk: &mut chunk,
                     mask: &mut CarvingMask::new(),
+                    filling: DRY,
                     chunk_x: 0,
                     chunk_z: 0,
                     carved: 0,
@@ -714,8 +727,8 @@ mod tests {
         let mut a = rock_chunk(120);
         let mut b = rock_chunk(120);
         assert_eq!(
-            carvers.carve(&mut a, &mut CarvingMask::new(), 3, -2),
-            carvers.carve(&mut b, &mut CarvingMask::new(), 3, -2)
+            carvers.carve(&mut a, &mut CarvingMask::new(), DRY, 3, -2),
+            carvers.carve(&mut b, &mut CarvingMask::new(), DRY, 3, -2)
         );
         for z in 0..16 {
             for x in 0..16 {
@@ -733,7 +746,7 @@ mod tests {
         let carvers = Carvers::new(42);
         for cx in 0..60 {
             let mut here = rock_chunk(120);
-            if carvers.carve(&mut here, &mut CarvingMask::new(), cx, 0) == 0 {
+            if carvers.carve(&mut here, &mut CarvingMask::new(), DRY, cx, 0) == 0 {
                 continue;
             }
             let edge: Vec<(usize, usize)> = (0..WORLD_HEIGHT)
@@ -744,7 +757,7 @@ mod tests {
                 continue;
             }
             let mut next = rock_chunk(120);
-            carvers.carve(&mut next, &mut CarvingMask::new(), cx + 1, 0);
+            carvers.carve(&mut next, &mut CarvingMask::new(), DRY, cx + 1, 0);
             let matched = edge
                 .iter()
                 .filter(|&&(y, z)| next.get(0, y, z) == TerrainBlock::Air)
@@ -765,7 +778,7 @@ mod tests {
         let carved_chunks = (0..100)
             .filter(|&i| {
                 let mut chunk = rock_chunk(120);
-                carvers.carve(&mut chunk, &mut CarvingMask::new(), i * 5, i * -3) > 0
+                carvers.carve(&mut chunk, &mut CarvingMask::new(), DRY, i * 5, i * -3) > 0
             })
             .count();
         // About 11% of chunks start a carver, and each reaches several chunks around.
@@ -780,7 +793,7 @@ mod tests {
         let carvers = Carvers::new(42);
         for i in 0..30 {
             let mut chunk = rock_chunk(MIN_Y + WORLD_HEIGHT as i32 - 1);
-            carvers.carve(&mut chunk, &mut CarvingMask::new(), i * 7, i);
+            carvers.carve(&mut chunk, &mut CarvingMask::new(), DRY, i * 7, i);
             for z in 0..16 {
                 for x in 0..16 {
                     assert_ne!(chunk.get(x, WORLD_HEIGHT - 1, z), TerrainBlock::Air);

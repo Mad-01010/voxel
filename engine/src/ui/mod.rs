@@ -1,10 +1,11 @@
 //! The HUD as a list of coloured, textured quads, in screen pixels. Pure layout: no
 //! wgpu, no game state, so it can be tested without a window.
 
+pub mod crack;
 pub mod icons;
 pub mod outline;
 
-use crate::{world::chunk::BlockId, world::snapshot::HudSnapshot};
+use crate::{blocks::BlockId, world::snapshot::HudSnapshot};
 
 /// The texture layer meaning "no texture: draw the colour as it is".
 pub const SOLID: u32 = u32::MAX;
@@ -446,7 +447,7 @@ mod tests {
         let scale = ui_scale(screen.1);
         let slots = slot_rects(screen, scale);
         let icon = |block: BlockId| match block {
-            BlockId::Dirt => Icon {
+            BlockId::DIRT => Icon {
                 layer: 1,
                 tint: [0.2, 0.9, 0.3],
             },
@@ -456,7 +457,7 @@ mod tests {
             },
         };
         let mut hotbar = [None; 9];
-        hotbar[5] = Some(BlockId::Dirt);
+        hotbar[5] = Some(BlockId::DIRT);
         let hud = HudSnapshot {
             hotbar,
             selected: 0,

@@ -2,7 +2,7 @@
 //! ([`crate::blocks::appearance`]) and the HUD layout ([`crate::ui`]), which don't know about
 //! each other.
 
-use crate::{blocks::appearance::face_look, world::chunk::BlockId, meshing::mesh::Face, ui::Icon};
+use crate::{blocks::BlockId, blocks::appearance::face_look, meshing::mesh::Face, ui::Icon};
 
 /// The colour tinted icons are multiplied by, as linear RGB: a mild green.
 ///
@@ -40,22 +40,22 @@ mod tests {
     #[test]
     fn stone_icon_is_stone_untinted() {
         let icon = block_icon(BlockId::Stone);
-        assert_eq!(icon.layer, TextureId::Stone.layer() as u32);
+        assert_eq!(icon.layer, TextureId::Stone.layer());
         assert_eq!(icon.tint, [1.0; 3]);
     }
 
     /// Grass shows its top texture, with the icon tint applied.
     #[test]
     fn grass_icon_is_the_tinted_top() {
-        let icon = block_icon(BlockId::Grass);
-        assert_eq!(icon.layer, TextureId::GrassTop.layer() as u32);
+        let icon = block_icon(BlockId::GRASS);
+        assert_eq!(icon.layer, TextureId::GrassTop.layer());
         assert_eq!(icon.tint, ICON_TINT);
     }
 
     /// Every solid block has an icon.
     #[test]
     fn every_real_block_has_an_icon() {
-        for block in [BlockId::Stone, BlockId::Dirt, BlockId::Grass, BlockId::Lamp] {
+        for block in [BlockId::Stone, BlockId::DIRT, BlockId::GRASS, BlockId::Lamp] {
             block_icon(block); // would panic if it had no look
         }
     }

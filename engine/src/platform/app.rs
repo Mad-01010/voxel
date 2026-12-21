@@ -9,8 +9,8 @@ use winit::{
 };
 
 use crate::{
-    platform::frame_stats::FrameStats,
-    game::Game,
+    game::{Game, save::default_folder},
+    platform::frame_stats::{FrameStats, FrameSummary},
     platform::{Platform, PlatformEvent},
     render::Renderer,
 };
@@ -33,8 +33,11 @@ fn advance_clock(accumulator: &mut f32, frame_dt: f32) -> u32 {
     ticks
 }
 
+/// Fixed simulation steps a second.
+pub const STEPS_PER_SECOND: u64 = 60;
+
 /// Length of one fixed simulation step, in seconds (1/60 s, so 60 updates per second).
-const TICK: f32 = 1.0 / 60.0;
+const TICK: f32 = 1.0 / STEPS_PER_SECOND as f32;
 
 /// The longest frame time, in seconds, that is added to the simulation clock.
 ///
@@ -72,7 +75,11 @@ pub struct Running {
     /// Time in seconds that has passed but not yet been simulated. Each [`TICK`] of
     /// simulation takes one tick's worth out of it.
     accumulator: f32,
+    /// Collects frame times, summarising them once a second.
     frame_stats: FrameStats,
+    /// The most recent second's frame timing, for the debug screen. `None` until the
+    /// first second has passed.
+    frame_summary: Option<FrameSummary>,
 }
 
 impl ApplicationHandler for App {
@@ -102,10 +109,11 @@ impl ApplicationHandler for App {
                     *self = App::Running(Running {
                         renderer,
                         platform,
-                        game: Game::new(),
+                        game: Game::new(default_folder()),
                         last_frame: Instant::now(),
                         accumulator: 0.0,
                         frame_stats: FrameStats::new(1.0),
+                        frame_summary: None,
                     });
                 }
                 Err(e) => {
@@ -158,6 +166,16 @@ impl ApplicationHandler for App {
         }
     }
 
+    /// Called once, as the event loop ends, whatever ended it: saves the game. (Dropping the
+    /// app then waits for the files to be written.)
+    ///
+    /// * `_event_loop`: The active event loop. Unused.
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        if let App::Running(running) = self {
+            running.game.save();
+        }
+    }
+
     /// Called when the event queue is empty and the loop is about to sleep.
     ///
     /// Asks for another redraw, so frames keep coming continuously rather than only
@@ -205,6 +223,8 @@ impl Running {
         let now = Instant::now();
         let dt = (now - self.last_frame).as_secs_f32();
         self.last_frame = now;
+        // `Option::or` keeps the new summary if there is one, else the previous one.
+        self.frame_summary = self.frame_stats.record(dt).or(self.frame_summary);
 
         for _ in 0..advance_clock(&mut self.accumulator, dt) {
             self.game.update(&self.platform.input, TICK);
@@ -217,7 +237,11 @@ impl Running {
         self.renderer.apply_mesh_update(updates);
 
         if self.platform.window_info.is_renderable() {
-            let snapshot = self.game.snapshot(&self.platform.window_info);
+            let snapshot = self.game.snapshot(
+                &self.platform.window_info,
+                self.frame_summary,
+                self.renderer.stats(),
+            );
             if let Err(e) = self.renderer.render(&snapshot) {
                 eprintln!("render error: {e:?}");
                 event_loop.exit();

@@ -20,14 +20,15 @@
 //! between the eight grid points around each block ([`CaveGrid`]). Caves are big and
 //! smooth, so the blend loses nothing you'd notice.
 //!
-//! **No water yet.** TFC's aquifers decide which caves fill with water, and to what
-//! level. Without them, caves are dry: a block next to water (above it, or beside it in
-//! the same chunk) is never carved, so seas and rivers don't drain into the caves below.
-//! This also applies to [`crate::carvers`].
+//! What a carved block becomes is the aquifers' to say ([`crate::aquifer`], through a
+//! [`Filling`]): air, water or lava, or rock still, for a wall round a pool. The same goes for
+//! [`crate::carvers`]. Departure: a block next to water over sea level (a volcano's crater
+//! lake, which the aquifers know nothing of) is never carved, so the lake doesn't hang over
+//! a cave. TFC lets carvers cut into its bed.
 
 use crate::{
     biome_noise::clamped_map,
-    fill::{MIN_Y, TerrainBlock, TerrainChunk, WORLD_HEIGHT},
+    fill::{MIN_Y, SEA_LEVEL_Y, TerrainBlock, TerrainChunk, WORLD_HEIGHT},
     perlin::NormalNoise,
 };
 
@@ -36,18 +37,27 @@ use crate::{
 /// Whether a cave can carve this block away: anything solid except ice (Minecraft's
 /// `overworld_carver_replaceables`, roughly). Air and water have nothing to carve.
 pub fn carvable(block: TerrainBlock) -> bool {
-    !matches!(
-        block,
-        TerrainBlock::Air | TerrainBlock::Water | TerrainBlock::Ice
-    )
+    !(block.is_water()
+        || matches!(
+            block,
+            TerrainBlock::Air | TerrainBlock::Ice | TerrainBlock::SeaIce
+        ))
 }
 
-/// Whether a block has water right above it or beside it, within the chunk. Caves don't
-/// carve those, so water stays where it is rather than hanging over a hole.
+/// What a block becomes when it's carved, or `None` if it's to stay: from the block's position
+/// in its chunk (x, y up from [`MIN_Y`], z) and its density, 0 or less (0 for carvers).
+pub type Filling<'a> = &'a dyn Fn([usize; 3], f64) -> Option<TerrainBlock>;
+
+/// Whether a block has water right above it or beside it, within the chunk, over sea level.
+/// Caves don't carve those, so a crater lake stays where it is rather than hanging over a hole.
 ///
 /// * `lx`, `ly`, `lz`: The block, in chunk-local coordinates (`ly` from 0 at `MIN_Y`).
-pub fn touches_water(chunk: &TerrainChunk, lx: usize, ly: usize, lz: usize) -> bool {
-    let water = |x: usize, y: usize, z: usize| chunk.get(x, y, z) == TerrainBlock::Water;
+pub fn touches_high_water(chunk: &TerrainChunk, lx: usize, ly: usize, lz: usize) -> bool {
+    const SEA_LEVEL: usize = (SEA_LEVEL_Y - MIN_Y) as usize;
+    if ly + 1 < SEA_LEVEL {
+        return false;
+    }
+    let water = |x: usize, y: usize, z: usize| y >= SEA_LEVEL && chunk.get(x, y, z).is_water();
     (ly + 1 < WORLD_HEIGHT && water(lx, ly + 1, lz))
         || (lx > 0 && water(lx - 1, ly, lz))
         || (lx < 15 && water(lx + 1, ly, lz))
@@ -55,15 +65,27 @@ pub fn touches_water(chunk: &TerrainChunk, lx: usize, ly: usize, lz: usize) -> b
         || (lz < 15 && water(lx, ly, lz + 1))
 }
 
-/// Carves one block to air if it's carvable and not next to water. Returns whether it
-/// did.
-pub fn carve(chunk: &mut TerrainChunk, lx: usize, ly: usize, lz: usize) -> bool {
-    if carvable(chunk.get(lx, ly, lz)) && !touches_water(chunk, lx, ly, lz) {
-        chunk.set(lx, ly, lz, TerrainBlock::Air);
-        true
-    } else {
-        false
+/// Carves one block, if it's carvable and not next to a crater lake.
+///
+/// * `lx`, `ly`, `lz`: The block, in chunk-local coordinates.
+/// * `density`: How solid it is: 0 or less.
+/// * `filling`: What it becomes.
+///
+/// Returns whether it was carved.
+pub fn carve(
+    chunk: &mut TerrainChunk,
+    [lx, ly, lz]: [usize; 3],
+    density: f64,
+    filling: Filling,
+) -> bool {
+    if !carvable(chunk.get(lx, ly, lz)) || touches_high_water(chunk, lx, ly, lz) {
+        return false;
     }
+    let Some(block) = filling([lx, ly, lz], density) else {
+        return false;
+    };
+    chunk.set(lx, ly, lz, block);
+    true
 }
 
 // ---- the carving mask ----
@@ -466,11 +488,13 @@ impl CaveGrid {
 ///
 /// * `chunk`: The filled chunk, heights and all.
 /// * `noises`: The cave noises.
+/// * `filling`: What each becomes.
 /// * `chunk_x`, `chunk_z`: The chunk, in chunks.
 pub fn carve_noise_caves(
     chunk: &mut TerrainChunk,
     mask: &mut CarvingMask,
     noises: &CaveNoises,
+    filling: Filling,
     chunk_x: i32,
     chunk_z: i32,
 ) -> usize {
@@ -489,7 +513,8 @@ pub fn carve_noise_caves(
             let mut roofed = false;
             for ly in (1..=surface).rev() {
                 let ly = ly as usize;
-                if grid.density(lx, ly, lz) <= 0.0 && carve(chunk, lx, ly, lz) {
+                let density = grid.density(lx, ly, lz);
+                if density <= 0.0 && carve(chunk, [lx, ly, lz], density, filling) {
                     carved += 1;
                     if roofed {
                         mask.set(lx, ly, lz);
@@ -506,6 +531,7 @@ pub fn carve_noise_caves(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fluid::Fluid;
     use crate::rock::{Rock, RockForm};
 
     fn rock() -> TerrainBlock {
@@ -522,7 +548,7 @@ mod tests {
                     let block = if y <= height {
                         rock()
                     } else {
-                        TerrainBlock::Water
+                        TerrainBlock::Water(Fluid::Fresh)
                     };
                     chunk.set(x, (y - MIN_Y) as usize, z, block);
                 }
@@ -535,38 +561,46 @@ mod tests {
 
     #[test]
     fn only_solid_non_ice_blocks_are_carvable() {
-        assert!(carvable(rock()) && carvable(TerrainBlock::Dirt) && carvable(TerrainBlock::Grass));
+        assert!(carvable(rock()) && carvable(TerrainBlock::DIRT) && carvable(TerrainBlock::GRASS));
         assert!(carvable(TerrainBlock::BituminousCoal));
         assert!(
             !carvable(TerrainBlock::Air)
-                && !carvable(TerrainBlock::Water)
+                && !carvable(TerrainBlock::Water(Fluid::Fresh))
                 && !carvable(TerrainBlock::Ice)
         );
     }
 
     #[test]
-    fn blocks_next_to_water_are_left_alone() {
-        let mut chunk = solid_chunk(40, 62);
-        let floor = (40 - MIN_Y) as usize;
-        assert!(
-            touches_water(&chunk, 5, floor, 5),
-            "water right above the sea floor"
-        );
-        assert!(!carve(&mut chunk, 5, floor, 5));
-        assert!(
-            !touches_water(&chunk, 5, floor - 1, 5),
-            "one block down is clear"
-        );
-        assert!(carve(&mut chunk, 5, floor - 1, 5));
+    fn only_water_over_sea_level_keeps_caves_off() {
+        // A lake 20 deep in a crater.
+        let mut chunk = solid_chunk(100, 120);
+        let floor = (100 - MIN_Y) as usize;
+        let dry: Filling = &|_, _| Some(TerrainBlock::Air);
+        assert!(touches_high_water(&chunk, 5, floor, 5), "its bed");
+        assert!(!carve(&mut chunk, [5, floor, 5], 0.0, dry));
+        assert!(!touches_high_water(&chunk, 5, floor - 1, 5), "one down");
+        assert!(carve(&mut chunk, [5, floor - 1, 5], 0.0, dry));
         assert_eq!(chunk.get(5, floor - 1, 5), TerrainBlock::Air);
-        // Beside water counts too.
-        chunk.set(8, 10, 8, TerrainBlock::Water);
-        assert!(
-            touches_water(&chunk, 9, 10, 8) && touches_water(&chunk, 8, 10, 7),
-            "beside"
-        );
-        assert!(touches_water(&chunk, 8, 9, 8), "below it");
-        assert!(!touches_water(&chunk, 9, 9, 9), "diagonal doesn't count");
+        // Beside water counts too, but not diagonally.
+        chunk.set(8, 150, 8, TerrainBlock::Water(Fluid::Fresh));
+        assert!(touches_high_water(&chunk, 9, 150, 8) && touches_high_water(&chunk, 8, 150, 7));
+        assert!(touches_high_water(&chunk, 8, 149, 8), "below it");
+        assert!(!touches_high_water(&chunk, 9, 149, 9));
+        // The sea's floor is the aquifers' business.
+        let sea = solid_chunk(40, SEA_LEVEL_Y - 1);
+        assert!(!touches_high_water(&sea, 5, (40 - MIN_Y) as usize, 5));
+    }
+
+    #[test]
+    fn a_carved_block_becomes_whats_asked_or_stays() {
+        let mut chunk = solid_chunk(40, 40);
+        let water = TerrainBlock::Water(Fluid::Fresh);
+        let filling: Filling = &|[x, _, _], density| (x > 3 && density < -0.5).then_some(water);
+        assert!(carve(&mut chunk, [4, 20, 0], -0.6, filling));
+        assert_eq!(chunk.get(4, 20, 0), water);
+        assert!(!carve(&mut chunk, [3, 20, 0], -0.6, filling));
+        assert!(!carve(&mut chunk, [5, 20, 0], 0.0, filling));
+        assert_eq!(chunk.get(5, 20, 0), rock());
     }
 
     // ---- the noises ----
@@ -768,7 +802,14 @@ mod tests {
         for (cx, cz) in [(0, 0), (3, -7), (-12, 5)] {
             let mut chunk = solid_chunk(40, 62);
             let mut mask = CarvingMask::new();
-            let carved = carve_noise_caves(&mut chunk, &mut mask, &noises, cx, cz);
+            let carved = carve_noise_caves(
+                &mut chunk,
+                &mut mask,
+                &noises,
+                &|_, _| Some(TerrainBlock::Air),
+                cx,
+                cz,
+            );
             total += carved;
             assert!(mask.count() <= carved);
             for (x, y, z) in mask.iter() {
@@ -786,7 +827,10 @@ mod tests {
                 for x in 0..16 {
                     // Water untouched, nothing carved right under it.
                     for y in 41..=62 {
-                        assert_eq!(chunk.get(x, (y - MIN_Y) as usize, z), TerrainBlock::Water);
+                        assert_eq!(
+                            chunk.get(x, (y - MIN_Y) as usize, z),
+                            TerrainBlock::Water(Fluid::Fresh)
+                        );
                     }
                     assert_eq!(
                         chunk.get(x, (40 - MIN_Y) as usize, z),

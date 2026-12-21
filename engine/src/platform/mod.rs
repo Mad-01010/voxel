@@ -3,9 +3,9 @@
 //! about `winit`.
 
 pub mod app;
+pub mod frame_stats;
 pub mod input;
 pub mod timing;
-pub mod frame_stats;
 
 use std::sync::Arc;
 
@@ -246,6 +246,8 @@ fn map_key(code: KeyCode) -> Option<Key> {
         KeyCode::ShiftLeft => Key::LShift,
         KeyCode::Escape => Key::Escape,
         KeyCode::KeyT => Key::T,
+        KeyCode::KeyY => Key::Y,
+        KeyCode::F3 => Key::F3,
         KeyCode::Digit1 => Key::Num1,
         KeyCode::Digit2 => Key::Num2,
         KeyCode::Digit3 => Key::Num3,
@@ -296,6 +298,8 @@ mod tests {
             (KeyCode::ShiftLeft, Key::LShift),
             (KeyCode::Escape, Key::Escape),
             (KeyCode::KeyT, Key::T),
+            (KeyCode::KeyY, Key::Y),
+            (KeyCode::F3, Key::F3),
         ];
         for (code, key) in expected {
             assert_eq!(map_key(code), Some(key), "{code:?}");

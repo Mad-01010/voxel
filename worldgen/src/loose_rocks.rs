@@ -1,8 +1,10 @@
 //! Loose rocks lying about on the surface (TFC's `surface_loose_rocks`, in its
 //! top-layer step): a patch of up to eight in every chunk, of the rock underneath, half
-//! of them mossy where it's wet.
+//! of them mossy where it's wet. And now and then a pile of them on the floor of a carved
+//! tunnel (its `underground_loose_rocks`: [`place_cave_rocks`]).
 
 use crate::{
+    caves::CarvingMask,
     features::{Condition, Placement, Placements, Step},
     fill::{MIN_Y, TerrainBlock, TerrainChunk},
     rng::Rng,
@@ -26,7 +28,9 @@ pub fn surface_rock(chunk: &TerrainChunk, x: usize, z: usize) -> Option<Rock> {
     (0..ROCK_SEARCH_DEPTH)
         .filter(|d| top - d >= 0)
         .find_map(|d| match chunk.get(x, (top - d) as usize, z) {
-            TerrainBlock::Rock(rock, RockForm::Raw | RockForm::Gravel) => Some(rock),
+            TerrainBlock::Rock(rock, RockForm::Raw | RockForm::Hardened | RockForm::Gravel) => {
+                Some(rock)
+            }
             _ => None,
         })
 }
@@ -70,16 +74,7 @@ pub fn place_loose_rocks(
         // TFC asks about the rain where each rock lands, and only rolls for moss where
         // it's wet enough.
         let mossy = climate.at(x + dx, z + dz).rainfall > MOSSY_RAINFALL && rng.next_bool();
-        let pebbles = if rng.next_bool() {
-            Pebbles::Two
-        } else {
-            Pebbles::One
-        };
-        let form = if mossy {
-            RockForm::MossyLoose(pebbles)
-        } else {
-            RockForm::Loose(pebbles)
-        };
+        let form = loose(mossy, rng);
         out.push(
             Step::TopLayer,
             Placement {
@@ -92,9 +87,146 @@ pub fn place_loose_rocks(
     tries.len()
 }
 
+/// TFC tries loose rocks underground in one chunk in this many...
+const CAVE_ROCKS_RARITY: u32 = 20;
+/// ...this many times...
+const CAVE_ROCKS_TRIES: u32 = 25;
+/// ...each from a height between these (TFC y, inclusive).
+const CAVE_ROCKS_HEIGHTS: (i32, i32) = (-32, 59);
+/// How far down each try looks for a floor.
+const CAVE_FLOOR_SEARCH: i32 = 12;
+
+/// The floor under a spot (Minecraft's `environment_scan` down, as TFC sets it): the first
+/// solid block within [`CAVE_FLOOR_SEARCH`] below, with nothing but plain air on the way,
+/// the spot included.
+///
+/// * `y`: The spot (TFC y).
+/// * `block_at`: The block at a height (TFC y) and whether it's plain air, not cave air.
+///
+/// Returns the floor's height.
+fn scan_down(y: i32, block_at: impl Fn(i32) -> (TerrainBlock, bool)) -> Option<i32> {
+    if !block_at(y).1 {
+        return None;
+    }
+    for below in (y - CAVE_FLOOR_SEARCH..y).rev() {
+        if below < MIN_Y {
+            return None;
+        }
+        let (block, plain_air) = block_at(below);
+        if !plain_air {
+            return crate::features::sturdy(block).then_some(below);
+        }
+    }
+    None
+}
+
+/// One chunk's loose rocks underground (TFC's `underground_loose_rocks`).
+///
+/// Two things about TFC's placement are easy to miss, and kept. It never moves off the
+/// chunk's corner (there's no `in_square`), so all the tries are in that one column. And it
+/// looks for Minecraft's plain `air`, which the carvers leave; the noise caves are full of
+/// `cave_air`, so they get none. So they're rare: piles of a few stones in tunnels and
+/// ravines that cross a chunk's corner.
+///
+/// * `chunk`: The chunk, finished but for its features.
+/// * `cave_air`: What the noise opened.
+/// * `chunk_x`, `chunk_z`: Its position, in chunks.
+/// * `surface_rock`: The rock at the surface of the corner's column, which they're made of.
+/// * `rainfall`: The rain there, mm.
+/// * `rng`: Random numbers.
+///
+/// Returns them, as placements at their own heights.
+pub fn place_cave_rocks(
+    chunk: &TerrainChunk,
+    cave_air: &CarvingMask,
+    (chunk_x, chunk_z): (i32, i32),
+    surface_rock: Rock,
+    rainfall: f32,
+    rng: &mut Rng,
+) -> Vec<Placement> {
+    let mut out = Vec::new();
+    if rng.below(CAVE_ROCKS_RARITY) != 0 {
+        return out;
+    }
+    let (low, high) = CAVE_ROCKS_HEIGHTS;
+    for _ in 0..CAVE_ROCKS_TRIES {
+        let from = low + rng.below((high - low + 1) as u32) as i32;
+        let floor = scan_down(from, |y| {
+            let ly = (y - MIN_Y) as usize;
+            let block = chunk.get(0, ly, 0);
+            (block, block == TerrainBlock::Air && !cave_air.get(0, ly, 0))
+        });
+        let Some(floor) = floor else { continue };
+        // Never on ice (TFC's `canGenerateOn`).
+        if chunk.get(0, (floor - MIN_Y) as usize, 0) == TerrainBlock::Ice {
+            continue;
+        }
+        let mossy = rainfall > MOSSY_RAINFALL && rng.next_bool();
+        out.push(Placement {
+            pos: [16 * chunk_x, floor + 1, 16 * chunk_z],
+            block: TerrainBlock::Rock(surface_rock, loose(mossy, rng)),
+            condition: Condition::ForestGroundcover,
+        });
+    }
+    out
+}
+
+/// One or two loose stones, at random.
+///
+/// * `mossy`: Whether they're mossy.
+/// * `rng`: Random numbers: one is drawn.
+fn loose(mossy: bool, rng: &mut Rng) -> RockForm {
+    let pebbles = if rng.next_bool() {
+        Pebbles::Two
+    } else {
+        Pebbles::One
+    };
+    if mossy {
+        RockForm::MossyLoose(pebbles)
+    } else {
+        RockForm::Loose(pebbles)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cave_rocks_lie_in_carved_tunnels_at_the_chunks_corner_not_in_noise_caves() {
+        // A shaft from y 0 to 9 all over the chunk, granite round it.
+        let mut chunk = hillside();
+        let mut opened = CarvingMask::new();
+        for (x, z) in (0..16).flat_map(|x| (0..16).map(move |z| (x, z))) {
+            for y in -20..40 {
+                let open = (0..10).contains(&y);
+                let rock = TerrainBlock::Rock(Rock::Granite, RockForm::Raw);
+                let block = if open { TerrainBlock::Air } else { rock };
+                chunk.set(x, (y - MIN_Y) as usize, z, block);
+                if open {
+                    opened.set(x, (y - MIN_Y) as usize, z);
+                }
+            }
+        }
+        let rocks = |cave_air: &CarvingMask| -> Vec<Placement> {
+            (0..400)
+                .flat_map(|seed| {
+                    let rng = &mut Rng::new(seed);
+                    place_cave_rocks(&chunk, cave_air, (2, -1), Rock::Chalk, 100.0, rng)
+                })
+                .collect()
+        };
+        let found = rocks(&CarvingMask::new());
+        assert!(found.len() > 10, "{}", found.len());
+        for p in &found {
+            assert_eq!(p.pos, [32, 0, -16], "on the floor of the corner's column");
+            assert!(matches!(
+                p.block,
+                TerrainBlock::Rock(Rock::Chalk, RockForm::Loose(_))
+            ));
+        }
+        assert!(rocks(&opened).is_empty(), "cave air");
+    }
     use crate::{features::apply, surface::ColumnClimate};
 
     fn climate(rainfall: f32) -> ChunkClimate {
@@ -102,6 +234,7 @@ mod tests {
             temperature: 10.0,
             rainfall,
             rain_variance: 0.0,
+            base_groundwater: 0.0,
         })
     }
 
@@ -119,9 +252,9 @@ mod tests {
                     );
                 }
                 for y in 60..63 {
-                    chunk.set(x, (y - MIN_Y) as usize, z, TerrainBlock::Dirt);
+                    chunk.set(x, (y - MIN_Y) as usize, z, TerrainBlock::DIRT);
                 }
-                chunk.set(x, (63 - MIN_Y) as usize, z, TerrainBlock::Grass);
+                chunk.set(x, (63 - MIN_Y) as usize, z, TerrainBlock::GRASS);
                 chunk.set_height(x, z, 63);
             }
         }

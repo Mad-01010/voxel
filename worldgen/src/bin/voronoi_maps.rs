@@ -27,7 +27,9 @@ fn main() {
     draw("out/f1.png", &noise, |c| gray(c.f1 / 0.9));
     draw("out/edges.png", &noise, |c| gray(c.edge_distance() / 0.5));
 
-    println!("seed {seed}, jitter {jitter}, search radius {radius} -> out/cells.png, out/f1.png, out/edges.png");
+    println!(
+        "seed {seed}, jitter {jitter}, search radius {radius} -> out/cells.png, out/f1.png, out/edges.png"
+    );
 }
 
 fn draw(path: &str, noise: &Cellular2D, color: impl Fn(&Cell) -> Rgb<u8>) {
@@ -48,11 +50,19 @@ fn overlay_points(img: &mut RgbImage, noise: &Cellular2D) {
     for xi in -1..=squares_x + 1 {
         for zi in -1..=squares_z + 1 {
             let (gx, gz, _) = noise.feature_point(xi, zi);
-            let (cx, cz) = ((gx * noise.cell_size()) as i32, (gz * noise.cell_size()) as i32);
+            let (cx, cz) = (
+                (gx * noise.cell_size()) as i32,
+                (gz * noise.cell_size()) as i32,
+            );
             for dx in -2..=2 {
                 for dz in -2..=2 {
                     let (x, z) = (cx + dx, cz + dz);
-                    if dx * dx + dz * dz <= 4 && x >= 0 && z >= 0 && (x as u32) < WIDTH && (z as u32) < HEIGHT {
+                    if dx * dx + dz * dz <= 4
+                        && x >= 0
+                        && z >= 0
+                        && (x as u32) < WIDTH
+                        && (z as u32) < HEIGHT
+                    {
                         img.put_pixel(x as u32, z as u32, Rgb([25, 25, 25]));
                     }
                 }

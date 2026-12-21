@@ -11,6 +11,7 @@
 //!      contour (think Japan, the Aleutians);
 //!    - a **barrier island chain** off a rifting coast, along a distance-to-land contour
 //!      (think the US east coast).
+//!
 //!    It stops early once 3 ranges and 6 "island points" are placed (an arc is worth 2).
 //! 3. Features smaller than 46 points are thrown away: they were squeezed by the coastline or
 //!    region edge and wouldn't look like ranges.

@@ -12,10 +12,11 @@ use crate::{
     surface::ChunkClimate,
     trees::forest::ForestType,
 };
+use serde::{Deserialize, Serialize};
 
 /// Which of TFC's four stick models a stick on the ground is drawn with. Purely for
 /// looks: TFC picks one at random for every stick.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum StickShape {
     One,
     Two,
@@ -87,7 +88,7 @@ fn place_patch(
     let z = 16 * chunk_z + rng.below(16) as i32;
     let here = climate.at(x, z);
     let fits = (patch.temperature.0..=patch.temperature.1).contains(&here.temperature)
-        && (patch.groundwater.0..=patch.groundwater.1).contains(&here.rainfall)
+        && (patch.groundwater.0..=patch.groundwater.1).contains(&here.average_groundwater())
         && forest.stats().density >= patch.min_forest;
     if !fits {
         return 0;
@@ -157,6 +158,7 @@ mod tests {
             temperature,
             rainfall: 200.0,
             rain_variance: 0.0,
+            base_groundwater: 0.0,
         })
     }
 

@@ -7,8 +7,10 @@
 //! The metal ores come in three grades, which decide how much metal you get from them.
 //! The other minerals and gems have just one.
 
+use serde::{Deserialize, Serialize};
+
 /// How rich a piece of metal ore is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Grade {
     Poor,
     Normal,
@@ -30,7 +32,7 @@ impl Grade {
 }
 
 /// The ores that are smelted for metal, which come in grades.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Metal {
     /// Copper.
     NativeCopper,
@@ -94,8 +96,41 @@ impl Metal {
     }
 }
 
+/// The metals found loose in gravel (TFC's `OreDeposit`): specks of ore washed out of the
+/// rock, for panning. Each comes in every rock's gravel ([`RockForm::Deposit`]).
+///
+/// [`RockForm::Deposit`]: crate::rock::RockForm::Deposit
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Deposit {
+    NativeCopper,
+    NativeSilver,
+    NativeGold,
+    Cassiterite,
+}
+
+impl Deposit {
+    /// Every deposit, in declaration order.
+    pub const ALL: [Deposit; 4] = [
+        Deposit::NativeCopper,
+        Deposit::NativeSilver,
+        Deposit::NativeGold,
+        Deposit::Cassiterite,
+    ];
+
+    /// The deposit's name as TFC writes it, which is also its texture's name
+    /// (`deposit/<name>.png`).
+    pub fn name(self) -> &'static str {
+        match self {
+            Deposit::NativeCopper => "native_copper",
+            Deposit::NativeSilver => "native_silver",
+            Deposit::NativeGold => "native_gold",
+            Deposit::Cassiterite => "cassiterite",
+        }
+    }
+}
+
 /// Minerals and gems: one grade each.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Mineral {
     Amethyst,
     Borax,
@@ -112,13 +147,15 @@ pub enum Mineral {
     Pyrite,
     Ruby,
     Saltpeter,
+    Sapphire,
     Sulfur,
     Sylvite,
+    Topaz,
 }
 
 impl Mineral {
     /// Every mineral, in declaration order.
-    pub const ALL: [Mineral; 15] = [
+    pub const ALL: [Mineral; 17] = [
         Mineral::Amethyst,
         Mineral::Borax,
         Mineral::Cinnabar,
@@ -132,8 +169,10 @@ impl Mineral {
         Mineral::Pyrite,
         Mineral::Ruby,
         Mineral::Saltpeter,
+        Mineral::Sapphire,
         Mineral::Sulfur,
         Mineral::Sylvite,
+        Mineral::Topaz,
     ];
 
     /// The mineral's name as TFC writes it: `lapis_lazuli`, `sulfur`...
@@ -152,14 +191,16 @@ impl Mineral {
             Mineral::Pyrite => "pyrite",
             Mineral::Ruby => "ruby",
             Mineral::Saltpeter => "saltpeter",
+            Mineral::Sapphire => "sapphire",
             Mineral::Sulfur => "sulfur",
             Mineral::Sylvite => "sylvite",
+            Mineral::Topaz => "topaz",
         }
     }
 }
 
 /// Any ore that can sit in a rock.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Ore {
     /// A metal ore, at some grade.
     Graded(Metal, Grade),
@@ -218,11 +259,15 @@ mod tests {
         for (i, metal) in Metal::ALL.iter().enumerate() {
             assert_eq!(*metal as usize, i);
         }
+        for (i, deposit) in Deposit::ALL.iter().enumerate() {
+            assert_eq!(*deposit as usize, i);
+        }
+        assert_eq!(Deposit::ALL.len(), Deposit::Cassiterite as usize + 1);
         for (i, mineral) in Mineral::ALL.iter().enumerate() {
             assert_eq!(*mineral as usize, i);
         }
         assert_eq!(Metal::ALL.len(), Metal::Tetrahedrite as usize + 1);
-        assert_eq!(Mineral::ALL.len(), Mineral::Sylvite as usize + 1);
+        assert_eq!(Mineral::ALL.len(), Mineral::Topaz as usize + 1);
     }
 
     #[test]

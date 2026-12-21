@@ -51,7 +51,7 @@ pub const MIN_EDGE_DISTANCE: f64 = 0.05;
 ///    so without this the warped noise would jump at every border and leave a cliff.
 ///
 /// Return a closure: `move |x: f64, z: f64| { ... }`. `move` makes the closure take
-/// ownership of `noise` and `cells`,  ewhich it needs because it outlives this function.
+/// ownership of `noise` and `cells`, which it needs because it outlives this function.
 pub fn hotspot_warp(
     noise: impl Noise2D,
     cells: Cellular2D,
@@ -72,13 +72,75 @@ pub fn hotspot_warp(
     }
 }
 
-/// Erupting volcanoes: OpenSimplex noise, keeping only the top of each peak (above 0.75),
-/// rescaled, then TFC's generic octaves for size variety. Values are 0 almost everywhere.
-fn active(seed: u32) -> impl Noise2D {
+/// The very large cells (~16,000 blocks) that each give their hotspots one drift
+/// direction (TFC's `BiomeNoise.plateRegions`, in blocks).
+///
+/// * `seed`: The world seed.
+///
+/// Returns the cells.
+pub fn plate_regions(seed: u32) -> Cellular2D {
+    // TFC: new Cellular2D(seed).spread(0.00590625f / CELL_WIDTH_IN_GRID), in blocks.
+    Cellular2D::new(seed ^ 0x51ED_270B)
+        .with_cell_size(units::CELL_WIDTH_IN_GRID as f64 / 0.00590625)
+}
+
+/// Erupting volcanoes (TFC's `activeHotSpots`): OpenSimplex noise, keeping only the top
+/// of each peak (above 0.75), rescaled, then TFC's generic octaves for size variety.
+/// Values are 0 almost everywhere, and up to about 1 at a volcano's heart.
+///
+/// * `seed`: The world seed.
+///
+/// Returns the noise, in block coordinates.
+pub fn active_hot_spots(seed: u32) -> impl Noise2D {
     OpenSimplex2D::new(sub_seed(seed, 2))
         .map(|y| if y > 0.75 { (y - 0.75) * 7.2 } else { 0.0 })
         .octaves(3)
         .spread(0.003)
+}
+
+/// The second volcano in each chain, gone quiet (TFC's `dormantHotSpots`): the active
+/// field moved 1024 to 2048 blocks along the plate's drift, a little shrunk.
+///
+/// * `seed`: The world seed.
+///
+/// Returns the noise, in block coordinates.
+pub fn dormant_hot_spots(seed: u32) -> impl Noise2D {
+    hotspot_warp(active_hot_spots(seed), plate_regions(seed), 1024.0, 0.0)
+        .map(|y| (y - 0.1).max(0.0) * 1.111)
+}
+
+/// The third volcano in each chain (TFC's `extinctHotSpots`): moved twice as far, and
+/// curving.
+///
+/// * `seed`: The world seed.
+///
+/// Returns the noise, in block coordinates.
+pub fn extinct_hot_spots(seed: u32) -> impl Noise2D {
+    hotspot_warp(active_hot_spots(seed), plate_regions(seed), 2048.0, 0.25)
+        .map(|y| (y - 0.2).max(0.0) * 1.25)
+}
+
+/// The fourth and oldest volcano in each chain (TFC's `ancientHotSpots`): moved three
+/// times as far, curving more.
+///
+/// * `seed`: The world seed.
+///
+/// Returns the noise, in block coordinates.
+pub fn ancient_hot_spots(seed: u32) -> impl Noise2D {
+    hotspot_warp(active_hot_spots(seed), plate_regions(seed), 3072.0, 0.5)
+        .map(|y| (y - 0.3).max(0.0) * 1.4286)
+}
+
+/// Every hotspot layer at once: the largest of the four (TFC's `hotSpotIntensity`).
+///
+/// * `seed`: The world seed.
+///
+/// Returns the noise, in block coordinates.
+pub fn hot_spot_intensity(seed: u32) -> impl Noise2D {
+    active_hot_spots(seed)
+        .max(dormant_hot_spots(seed))
+        .max(extinct_hot_spots(seed))
+        .max(ancient_hot_spots(seed))
 }
 
 /// All four hotspot layers for a world seed.
@@ -92,22 +154,18 @@ pub struct HotspotNoise {
 }
 
 impl HotspotNoise {
+    /// The four layers for a world seed.
+    ///
+    /// * `seed`: The world seed.
+    ///
+    /// Returns them.
     pub fn new(seed: u32) -> Self {
-        // TFC: new Cellular2D(seed).spread(0.00590625f / CELL_WIDTH_IN_GRID), in blocks.
-        let cells = Cellular2D::new(seed ^ 0x51ED_270B)
-            .with_cell_size(units::CELL_WIDTH_IN_GRID as f64 / 0.00590625);
         Self {
-            active: active(seed).boxed(),
-            dormant: hotspot_warp(active(seed), cells.clone(), 1024.0, 0.0)
-                .map(|y| (y - 0.1).max(0.0) * 1.111)
-                .boxed(),
-            extinct: hotspot_warp(active(seed), cells.clone(), 2048.0, 0.25)
-                .map(|y| (y - 0.2).max(0.0) * 1.25)
-                .boxed(),
-            ancient: hotspot_warp(active(seed), cells.clone(), 3072.0, 0.5)
-                .map(|y| (y - 0.3).max(0.0) * 1.4286)
-                .boxed(),
-            cells,
+            active: active_hot_spots(seed).boxed(),
+            dormant: dormant_hot_spots(seed).boxed(),
+            extinct: extinct_hot_spots(seed).boxed(),
+            ancient: ancient_hot_spots(seed).boxed(),
+            cells: plate_regions(seed),
         }
     }
 

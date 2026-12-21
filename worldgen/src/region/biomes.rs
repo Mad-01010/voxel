@@ -10,8 +10,8 @@
 //! 4. **Sea**: barrier islands, reefs, then by ocean depth (with atolls in warm water).
 //!
 //! Then a few overrides: hotspot volcanoes, salt flats and dunes in very dry areas, badlands
-//! turned to highlands where it's too wet, glaciated volcanoes, and salt marshes on hot wet
-//! coasts.
+//! turned to highlands where it's too wet, glaciated volcanoes, karst, and salt marshes on hot
+//! wet coasts.
 //!
 //! **Variety within a rule.** Where a rule has a list of options, the pick comes from small
 //! Voronoi blobs (`generator.biome_blobs()`), so a whole blob gets the same biome. The blob's
@@ -23,10 +23,10 @@
 //! place can glaciate at a temperature where a dry one stays bare, because there's snow to
 //! build glaciers from.
 //!
-//! **Not here yet:**
-//! - River valleys and lakes: they need the rivers task (TFC runs it before this one).
-//! - Karst biomes: they need to know if the surface rock is limestone-like, which needs the
-//!   block-level rock layers.
+//! **Karst.** Where the surface rock is one that water dissolves (chalk, dolomite, limestone
+//! or marble: [`has_karst_surface`]) and there's over 250 mm of rain, ordinary land becomes the
+//! karst biome nearest it in shape: tower karst where it's hot and very wet, stone forests
+//! (shilin), bare pavements (burren), bowls (dolines) or sinkholes (cenotes).
 //!
 //! From TFC's `ChooseBiomes`. Unit conversions as usual: TFC's distance to edge, and distance
 //! to ocean on land, are ours minus 1.
@@ -34,6 +34,7 @@
 use super::continents::continent_value;
 use super::{Altitude, HotspotAge, Ocean, Point, Region, RegionGenerator, Task, Terrain};
 use crate::biome::Biome::{self, *};
+use crate::rock_layers::{RockPoint, sample_at_layer};
 
 // Choice tables, one row per altitude band (Low, Mid, High). Repeats are deliberate: they make
 // an option more likely.
@@ -448,6 +449,108 @@ fn base_biome(
         sea_biome(rng_seed, area_seed, p)
     }
 }
+
+/// Whether the top layer of rock at a point is one that water dissolves (TFC's
+/// `KarstSurfaceRocks` task, which keeps the answer as `isSurfaceRockKarst`). The rock map
+/// smooths the points' edges later, so it's an estimate near them, as in TFC.
+///
+/// * `p`: The point, with its rock chosen.
+fn has_karst_surface(p: &Point) -> bool {
+    let rock = RockPoint {
+        kind: p.rock_type,
+        seed: p.rock_seed,
+    };
+    sample_at_layer(rock, 0).is_karst()
+}
+
+/// The karst biome a biome becomes on rock that dissolves.
+///
+/// * `biome`: The biome it would be. Ones with no karst kind (seas, deserts, ice) are kept.
+/// * `temperature`: The point's average temperature, °C.
+/// * `rain`: Its rainfall, mm: over 250.
+fn karst_biome(biome: Biome, temperature: f32, rain: f32) -> Biome {
+    if rain <= 375.0 {
+        if temperature > 5.0 {
+            cenote_biome(biome)
+        } else {
+            doline_biome(biome)
+        }
+    } else if rain > 425.0 && rain + 10.0 * temperature > 500.0 {
+        tower_karst_biome(biome)
+    } else if temperature > 9.0 {
+        shilin_biome(biome)
+    } else if temperature < 0.0 {
+        burren_biome(biome)
+    } else {
+        doline_biome(biome)
+    }
+}
+
+/// Tower karst (TFC's `getTowerKarstBiome`).
+fn tower_karst_biome(biome: Biome) -> Biome {
+    match biome {
+        SaltMarsh => TowerKarstBay,
+        Lowlands => TowerKarstLake,
+        Plains | LowCanyons => TowerKarstPlains,
+        Canyons => TowerKarstCanyons,
+        Hills | RollingHills | Badlands => TowerKarstHills,
+        Highlands => TowerKarstHighlands,
+        Plateau | PlateauWide => ExtremeDolinePlateau,
+        OldMountains | Mountains | OceanicMountains => ExtremeDolineMountains,
+        other => other,
+    }
+}
+
+/// Stone forests (TFC's `getShilinBiome`). Hills have none, unlike rolling hills (kept).
+fn shilin_biome(biome: Biome) -> Biome {
+    match biome {
+        Plains => ShilinPlains,
+        Canyons => ShilinCanyons,
+        RollingHills | Badlands => ShilinHills,
+        Plateau | PlateauWide => ShilinPlateau,
+        Highlands => ShilinHighlands,
+        other => other,
+    }
+}
+
+/// Bare limestone pavements (TFC's `getBurrenBiome`).
+fn burren_biome(biome: Biome) -> Biome {
+    match biome {
+        Plains | Canyons => BurrenPlains,
+        Badlands | Hills | RollingHills => BurrenBadlands,
+        Drumlins => BurrenRocheMoutonee,
+        Highlands => BurrenBadlandsTall,
+        Plateau | PlateauWide => BurrenPlateau,
+        other => other,
+    }
+}
+
+/// Bowl-shaped sinkholes (TFC's `getDolineBiome`).
+fn doline_biome(biome: Biome) -> Biome {
+    match biome {
+        Canyons => DolineCanyons,
+        Plains | LowCanyons => DolinePlains,
+        Hills => DolineHills,
+        RollingHills => DolineRollingHills,
+        Highlands => DolineHighlands,
+        Plateau | PlateauWide => DolinePlateau,
+        other => other,
+    }
+}
+
+/// Deep, steep sinkholes (TFC's `getCenoteBiome`).
+fn cenote_biome(biome: Biome) -> Biome {
+    match biome {
+        Canyons => CenoteCanyons,
+        Plains | LowCanyons => CenotePlains,
+        Hills => CenoteHills,
+        RollingHills => CenoteRollingHills,
+        Highlands => CenoteHighlands,
+        Plateau | PlateauWide => CenotePlateau,
+        other => other,
+    }
+}
+
 /// The finished biome for one point: base biome, then the overrides.
 pub fn choose_biome(
     generator: &RegionGenerator,
@@ -508,6 +611,10 @@ pub fn choose_biome(
         }
     } else if t < max_ice + 4.0 && shield {
         biome = GlaciatedShieldVolcano;
+    }
+
+    if rain > 250.0 && has_karst_surface(p) {
+        biome = karst_biome(biome, t, rain);
     }
 
     // Hot, wet, low coasts: mangrove-style salt marsh. (TFC distance to ocean <= 2, ours <= 3.)
@@ -587,6 +694,46 @@ mod tests {
             seen.len()
         );
     }
+    #[test]
+    fn karst_goes_by_climate() {
+        // Cool and middling wet, warm and middling wet, then wetter: frozen, cool, warm, hot.
+        for (temperature, rain, expected) in [
+            (0.0, 300.0, DolinePlains),
+            (10.0, 300.0, CenotePlains),
+            (-5.0, 400.0, BurrenPlains),
+            (5.0, 400.0, DolinePlains),
+            (12.0, 400.0, ShilinPlains),
+            (12.0, 450.0, TowerKarstPlains),
+            // Very wet, but not hot enough for towers.
+            (-5.0, 450.0, BurrenPlains),
+        ] {
+            let biome = karst_biome(Plains, temperature, rain);
+            assert_eq!(biome, expected, "{temperature} °C, {rain} mm");
+        }
+        assert_eq!(karst_biome(IceSheet, -20.0, 400.0), IceSheet);
+    }
+
+    #[test]
+    fn karst_is_only_on_rock_that_dissolves() {
+        let is_karst = |biome: Biome| {
+            let name = format!("{biome:?}");
+            ["Burren", "Shilin", "Doline", "Cenote", "TowerKarst"]
+                .iter()
+                .any(|kind| name.contains(kind))
+        };
+        let mut seen = 0;
+        for region in snapshots() {
+            for (gx, gz, p) in region.iter() {
+                if p.biome.is_some_and(is_karst) {
+                    assert!(has_karst_surface(p), "({gx}, {gz})");
+                    assert!(p.rainfall > 250.0, "({gx}, {gz})");
+                    seen += 1;
+                }
+            }
+        }
+        assert!(seen > 100, "{seen}");
+    }
+
     #[test]
     fn same_region_same_biomes() {
         let generator = RegionGenerator::new(1337);

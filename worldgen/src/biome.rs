@@ -256,6 +256,91 @@ impl Biome {
             )
     }
 
+    /// Whether this biome's water is the sea's (TFC's `BiomeBuilder.salty()`): the
+    /// oceans, shores, and the land biomes that are open to the sea (salt marshes,
+    /// oceanic mountains and their lakes, islands, salt flats). See
+    /// [`crate::fill::water_at`] for how a column's water is picked from it.
+    pub fn is_salty(self) -> bool {
+        use Biome::*;
+        matches!(
+            self,
+            Ocean
+                | OceanReef
+                | DeepOcean
+                | DeepOceanTrench
+                | OceanicVolcanicArc
+                | OceanAtolls
+                | DeepOceanAtolls
+                | OceanRidge
+                | SaltMarsh
+                | OceanicMountains
+                | VolcanicOceanicMountains
+                | VolcanicMountainIslands
+                | GuanoIsland
+                | VolcanicIsland
+                | Shore
+                | TidalFlats
+                | SeaStacks
+                | TerraceUpper
+                | TerraceLower
+                | SetbackCliffs
+                | CoastalDunes
+                | RockyShores
+                | Embayments
+                | OceanicMountainLake
+                | VolcanicOceanicMountainLake
+                | SaltFlats
+                | TowerKarstBay
+                | SunkenShieldVolcano
+                | ShieldVolcanoShore
+                | OldShieldVolcanoShore
+                | IceSheetOceanicMountainsEdge
+                | IceSheetOceanic
+                | IceSheetShore
+                | GlaciatedOceanicMountains
+                | GlaciatedVolcanicOceanicMountains
+                | GlaciallyCarvedOceanicMountains
+                | GlaciallyCarvedVolcanicOceanicMountains
+        )
+    }
+
+    /// Whether rivers run through this biome (TFC's `BiomeExtension.hasRivers`: every
+    /// biome but those built with `noRivers()`, which are the oceans, the shores and the
+    /// lakes).
+    pub fn has_rivers(self) -> bool {
+        use Biome::*;
+        !matches!(
+            self,
+            Ocean
+                | OceanReef
+                | DeepOcean
+                | DeepOceanTrench
+                | OceanicVolcanicArc
+                | OceanAtolls
+                | DeepOceanAtolls
+                | OceanRidge
+                | RiftLake
+                | Shore
+                | TidalFlats
+                | SeaStacks
+                | TerraceUpper
+                | TerraceLower
+                | SetbackCliffs
+                | CoastalDunes
+                | RockyShores
+                | Embayments
+                | Lake
+                | MountainLake
+                | OldMountainLake
+                | OceanicMountainLake
+                | VolcanicMountainLake
+                | VolcanicOceanicMountainLake
+                | PlateauLake
+                | SubglacialLake
+                | MeltwaterLake
+        )
+    }
+
     /// Whether this biome gets a shore where it meets the sea (TFC's `hasShore`). Some
     /// already meet the sea in their own way: canyons, oceanic mountains, islands.
     pub fn has_shore(self) -> bool {

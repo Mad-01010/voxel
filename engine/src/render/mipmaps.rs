@@ -116,7 +116,9 @@ pub const ALPHA_CUTOFF: u8 = 128;
 fn coverage(image: &[u8], scale: f32) -> f32 {
     let pixels = image.len() / 4;
     let kept = image
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .filter(|p| p[3] as f32 * scale >= ALPHA_CUTOFF as f32)
         .count();
     kept as f32 / pixels as f32
@@ -147,7 +149,7 @@ pub fn preserve_coverage(level: &[u8], target: f32) -> Vec<u8> {
     }
     let scale = high;
     let mut out = level.to_vec();
-    for p in out.chunks_exact_mut(4) {
+    for p in out.as_chunks_mut::<4>().0 {
         p[3] = (p[3] as f32 * scale).round().min(255.0) as u8;
     }
     out
@@ -185,7 +187,7 @@ pub fn mip_chain(level0: &[u8], size: u32) -> Vec<Vec<u8>> {
         s /= 2;
     }
 
-    let cutout = level0.chunks_exact(4).any(|p| p[3] < 255);
+    let cutout = level0.as_chunks::<4>().0.iter().any(|p| p[3] < 255);
     if !cutout {
         return raw;
     }
@@ -247,7 +249,7 @@ mod coverage_tests {
         let img = blades(|_| true);
         let chain = mip_chain(&img, 16);
         for level in &chain {
-            assert!(level.chunks_exact(4).all(|p| p[3] == 255));
+            assert!(level.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
         }
     }
 

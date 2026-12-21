@@ -410,7 +410,7 @@ fn distance_colour(distance: u8, near: [u8; 3], far: [u8; 3]) -> Rgb<u8> {
         return Rgb([255, 0, 255]);
     }
     let t = (distance as f64 / 40.0).min(1.0);
-    let shade = if distance % 5 == 0 { 0.8 } else { 1.0 };
+    let shade = if distance.is_multiple_of(5) { 0.8 } else { 1.0 };
     Rgb([0, 1, 2].map(|i| ((near[i] as f64 + (far[i] as f64 - near[i] as f64) * t) * shade) as u8))
 }
 

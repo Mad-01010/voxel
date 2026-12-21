@@ -6,12 +6,18 @@
 use cgmath::{Matrix4, SquareMatrix};
 use wgpu::util::DeviceExt;
 
-use crate::render::depth::DEPTH_FORMAT;
+use crate::{render::depth::DEPTH_FORMAT, world::snapshot::FrameSnapshot};
 
 /// The sun image, compiled into the binary. The path is relative to this file.
-const SUN_PNG: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/textures/sun.png"));
+const SUN_PNG: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/assets/textures/sun.png"
+));
 /// The moon image, compiled into the binary. The path is relative to this file.
-const MOON_PNG: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/textures/moon.png"));
+const MOON_PNG: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/assets/textures/moon.png"
+));
 
 /// What the sky shader reads. Must match `Sky` in `sky.wgsl`, field for field.
 #[repr(C)]
@@ -21,7 +27,7 @@ struct SkyUniform {
     inv_view_proj: [[f32; 4]; 4],
     /// xyz: unit vector towards the sun. w: daylight, 0.0 to 1.0.
     sun: [f32; 4],
-    /// xyz: the sky colour straight up, linear RGB. w: unused.
+    /// xyz: the sky colour straight up, linear RGB. w: how clear the sky is, 0 to 1.
     zenith: [f32; 4],
     /// The horizon
     horizon: [f32; 4],
@@ -32,7 +38,8 @@ impl SkyUniform {
     ///   terrain uses (including the depth-range correction).
     /// * `sun_direction`: Unit vector towards the sun.
     /// * `daylight`: How much sky light there is, 0.0 to 1.0.
-    /// * `zenith`: The sky colour straight up, linear RGB.
+    /// * `zenith`, `horizon`: The sky colour straight up and at the horizon, linear RGB.
+    /// * `clear`: How clear the sky is, 0 to 1.
     ///
     /// If the matrix can't be inverted (it always can, for a real camera), falls back
     /// to the identity so the sky is wrong for a frame instead of crashing.
@@ -42,6 +49,7 @@ impl SkyUniform {
         daylight: f32,
         zenith: [f32; 3],
         horizon: [f32; 3],
+        clear: f32,
     ) -> Self {
         let inverse = view_proj.invert().unwrap_or_else(Matrix4::identity);
         Self {
@@ -52,7 +60,7 @@ impl SkyUniform {
                 sun_direction[2],
                 daylight,
             ],
-            zenith: [zenith[0], zenith[1], zenith[2], 0.0],
+            zenith: [zenith[0], zenith[1], zenith[2], clear],
             horizon: [horizon[0], horizon[1], horizon[2], 0.0],
         }
     }
@@ -280,21 +288,17 @@ impl SkyRenderer {
     /// Call once a frame, before drawing: uploads the sky values.
     ///
     /// * `queue`: The GPU queue.
-    /// * `view_proj`: The camera's combined view and projection matrix, the same one
-    ///   the terrain uses.
-    /// * `sun_direction`: Unit vector towards the sun, from the snapshot.
-    /// * `daylight`: How much sky light there is, from the snapshot.
-    /// * `zenith`: The sky colour straight up, from the snapshot.
-    pub fn update(
-        &self,
-        queue: &wgpu::Queue,
-        view_proj: Matrix4<f32>,
-        sun_direction: [f32; 3],
-        daylight: f32,
-        zenith: [f32; 3],
-        horizon: [f32; 3],
-    ) {
-        let uniform = SkyUniform::new(view_proj, sun_direction, daylight, zenith, horizon);
+    /// * `snapshot`: The frame: its camera matrix (the one the terrain uses), sun, colours, and
+    ///   how far it's clouded over, which hides the sun, moon and stars.
+    pub fn update(&self, queue: &wgpu::Queue, snapshot: &FrameSnapshot) {
+        let uniform = SkyUniform::new(
+            snapshot.view_proj,
+            snapshot.sun_direction,
+            snapshot.daylight,
+            snapshot.sky_colour,
+            snapshot.fog.colour,
+            1.0 - snapshot.weather.level,
+        );
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniform));
     }
 

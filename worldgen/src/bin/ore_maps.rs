@@ -41,7 +41,7 @@ fn metal_colour(metal: Metal) -> [u8; 3] {
 
 fn colour(block: T) -> [u8; 3] {
     match block {
-        T::Air | T::Water => [10, 15, 40],
+        T::Air | T::Water(_) => [10, 15, 40],
         T::BituminousCoal | T::Lignite => [0, 0, 0],
         T::Rock(_, RockForm::Ore(Ore::Graded(metal, _))) => metal_colour(metal),
         T::Rock(_, RockForm::Ore(Ore::Mineral(_))) => [255, 255, 255],

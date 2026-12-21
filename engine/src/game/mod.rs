@@ -1,27 +1,37 @@
+pub mod breaking;
 pub mod camera;
+pub mod debug;
+pub mod save;
+pub mod weather;
 
-use std::sync::Arc;
+use std::path::PathBuf;
 
 use cgmath::Point3;
 use worldgen::{
-    fill::{ChunkGenerator, MIN_Y},
     ore::{Grade, Metal, Ore},
     rock::{Rock, RockForm},
 };
 
 use crate::{
+    blocks::BlockId,
+    blocks::hardness::Tool,
+    game::breaking::{Aim, Breaking, Outcome},
     game::camera::Camera,
-    world::chunk::{BlockId, CHUNK_X, CHUNK_Y, CHUNK_Z, ChunkPos},
-    world::daylight::TimeOfDay,
-    render::frustum::Frustum,
-    world::generation::GenScheduler,
-    platform::input::{InputState, Key, MouseButton},
-    world::light_scheduler::LightScheduler,
-    meshing::{MeshJob, MeshScheduler},
+    game::debug::{DebugInfo, Target},
+    game::save::SavedGame,
+    game::weather::{LocalWeather, cloud_over, dim},
     platform::WindowInfo,
-    world::raycast::{RayHit, raycast},
-    world::snapshot::{FogSnapshot, FrameSnapshot, HudSnapshot, MeshUpdate},
-    world::{World, generate_chunk, split_world_pos},
+    platform::app::STEPS_PER_SECOND,
+    platform::frame_stats::FrameSummary,
+    platform::input::{InputState, Key, MouseButton},
+    render::frustum::Frustum,
+    world::calendar::Calendar,
+    world::chunk::{CHUNK_X, CHUNK_Z},
+    world::flow::TICKS_PER_SECOND,
+    world::raycast::RayHit,
+    world::snapshot::{FogSnapshot, FrameSnapshot, GpuStats, HudSnapshot, MeshUpdate},
+    world::visibility::{SECTION_HEIGHT, SectionPos},
+    world::{LOAD_RADIUS, World},
 };
 
 /// Camera movement speed, in blocks per second.
@@ -29,33 +39,18 @@ const MOVE_SPEED: f32 = 30.0;
 /// Camera turn rate, in radians per unit of raw mouse movement.
 const LOOK_SENSITIVITY: f32 = 0.0025;
 
-/// Chunks are kept loaded this many chunks out from the camera, on x and z.
-const LOAD_RADIUS: i32 = 16;
-/// Chunks are only unloaded beyond this many chunks. It's one more than
-/// `LOAD_RADIUS`, so walking back and forth over a boundary doesn't unload and
-/// reload the same chunks every few steps.
-const UNLOAD_RADIUS: i32 = LOAD_RADIUS + 1;
 /// The seed for terrain generation.
-const WORLD_SEED: u64 = 42;
+const WORLD_SEED: u32 = 42;
 
-/// Mesh jobs running on worker threads at once.
-const MAX_IN_FLIGHT: usize = 8;
-/// Finished meshes handed to the renderer per frame, so GPU uploads are spread out.
-const MAX_UPLOADS_PER_FRAME: usize = 4;
-
-/// Finished chunks inserted into the world per frame: spreads out the relights and
-/// meshes each insert sets off.
-const MAX_INSERTS_PER_FRAME: usize = 4;
-
-/// A mesh reads light from the 3x3x3 chunks around it, and a relight's region is the
-/// same size, so chunks within this many chunks of each other interact.
-const LIGHT_INTERACTION_RADIUS: i32 = 2;
 /// How far the player can reach to break or place a block, in blocks.
 const REACH: f32 = 6.0;
 
-/// How many ticks pass per game tick while the fast-forward key is held. 60x
-/// turns a 20-minute day into 20 seconds, for testing.
-const FAST_FORWARD: u32 = 60;
+/// How many steps of time pass per game step while the fast-forward key (T) is held.
+/// 60x turns a 24-minute day into 24 seconds, for testing.
+const FAST_FORWARD: u64 = 60;
+
+/// Game steps between saves: 30 seconds' worth.
+const STEPS_PER_SAVE: u64 = 30 * STEPS_PER_SECOND;
 
 /// How many slots the hotbar has.
 const HOTBAR_SLOTS: usize = 9;
@@ -64,13 +59,6 @@ const HOTBAR_SLOTS: usize = 9;
 const FOG_END: f32 = (LOAD_RADIUS * CHUNK_X as i32) as f32;
 /// Where the fade begins, as a fraction of [`FOG_END`].
 const FOG_START_FRACTION: f32 = 0.5;
-
-/// Main-thread time per frame for starting relights and applying finished ones.
-const LIGHT_BUDGET: std::time::Duration = std::time::Duration::from_millis(3);
-
-/// The most chunks generating at once. Enough to keep every worker busy, few enough
-/// that a fast turn doesn't queue up chunks that are out of range by the time they run.
-const MAX_GEN_IN_FLIGHT: usize = 16;
 
 /// Moves the selection by `steps` slots, wrapping around the ends.
 ///
@@ -83,15 +71,16 @@ fn cycle_selection(selected: usize, steps: i32) -> usize {
     (selected as i32 + steps).rem_euclid(HOTBAR_SLOTS as i32) as usize
 }
 
-/// The world-space box a chunk occupies.
+/// The world-space box a section's mesh fits in: the section, and a block more all
+/// round, for plants nudged off their cell and models that reach past it.
 ///
-/// * `pos`: The chunk.
+/// * `pos`: The section.
 ///
 /// Returns the box's minimum and maximum corners.
-fn chunk_bounds(pos: ChunkPos) -> ([f32; 3], [f32; 3]) {
-    let size = [CHUNK_X as f32, CHUNK_Y as f32, CHUNK_Z as f32];
-    let min = std::array::from_fn(|i| pos[i] as f32 * size[i]);
-    let max = std::array::from_fn(|i| min[i] + size[i]);
+fn section_bounds(pos: SectionPos) -> ([f32; 3], [f32; 3]) {
+    let size = [CHUNK_X as f32, SECTION_HEIGHT as f32, CHUNK_Z as f32];
+    let min = std::array::from_fn(|i| pos[i] as f32 * size[i] - 1.0);
+    let max = std::array::from_fn(|i| min[i] + size[i] + 2.0);
     (min, max)
 }
 
@@ -101,34 +90,34 @@ fn chunk_bounds(pos: ChunkPos) -> ([f32; 3], [f32; 3]) {
 pub struct Game {
     /// The player's view. There is no separate body yet: the camera is the player.
     camera: Camera,
-    /// All loaded chunks and their light.
+    /// The world: blocks, and everything that loads, lights and meshes them.
     world: World,
+    /// The world's seed.
+    seed: u32,
     /// Whether the game wants the mouse grabbed for looking around.
     wants_capture: bool,
-    /// Builds chunk meshes on worker threads.
-    mesh_scheduler: MeshScheduler,
-    /// Computes chunk light on worker threads.
-    light_scheduler: LightScheduler,
     /// The block in each hotbar slot, or `None` for an empty slot.
     hotbar: [Option<BlockId>; 9],
     /// Which hotbar slot is selected, 0 to 8.
     selected: usize,
-    /// The time of day. Starts at [`TimeOfDay::NOON`], so a new game begins in full daylight.
-    time: TimeOfDay,
+    /// What the player breaks blocks with: sets how long each takes (see [`Tool`]). Bare
+    /// hands until there are tools to pick up.
+    tool: Tool,
+    /// How far the block being broken has got.
+    breaking: Breaking,
+    /// Whether the break button went down while the mouse was grabbed and is still down:
+    /// holding on from the click that grabbed it doesn't start breaking.
+    break_armed: bool,
+    /// The date and time of day. A new game starts at 06:00 on June 1, as TFC's does.
+    calendar: Calendar,
+    /// The weather round the camera.
+    weather: LocalWeather,
+    /// Game steps taken, to pick out the ones that are a game tick.
+    steps: u64,
     /// Scroll movement not yet turned into whole slot steps.
     scroll_remainder: f32,
-    /// Generates chunks on worker threads. Owns the world generator.
-    gen_scheduler: GenScheduler,
-}
-
-/// The squared distance between two chunk positions, in chunks.
-///
-/// Squared, because it's only used to sort by nearness and the square root would
-/// change nothing.
-///
-/// * `a`, `b`: The two chunk positions.
-fn chunk_dist2(a: ChunkPos, b: ChunkPos) -> i64 {
-    (0..3).map(|i| (a[i] as i64 - b[i] as i64).pow(2)).sum()
+    /// Whether the F3 debug screen is showing.
+    show_debug: bool,
 }
 
 /// Reads two keys as one axis of movement.
@@ -144,31 +133,39 @@ fn axis(input: &InputState, pos: Key, neg: Key) -> f32 {
 }
 
 impl Game {
-    /// Creates a game with the camera standing over the origin, looking along -z, the
-    /// mouse captured, and a single chunk at the origin so there's something to
-    /// see on the first frame. The rest of the world streams in from there.
-    pub fn new() -> Self {
-        let generator = Arc::new(ChunkGenerator::new(WORLD_SEED as u32));
+    /// Goes on with the game saved in a folder, or starts a new one there.
+    ///
+    /// A new game has the camera standing over the origin, looking along -z. Either way the
+    /// mouse is captured, and the world starts with the chunk the camera is in, so there's
+    /// something to see on the first frame; the rest streams in from there.
+    ///
+    /// * `folder`: The save's folder, or `None` to start afresh and save nothing.
+    pub fn new(folder: Option<PathBuf>) -> Self {
+        let saved = folder.as_deref().and_then(SavedGame::read);
+        let seed = saved.map_or(WORLD_SEED, |saved| saved.seed);
+        let start = saved.map_or([0.0, 0.0, 2.0], |saved| saved.eye);
+        let world = World::new(seed, start, folder);
 
-        let mut world = World::new();
-        world.insert_chunk([0, 0, 0], generate_chunk(&generator, [0, 0, 0]));
-
-        // Stand just above the ground (or the sea) at the origin. Worldgen heights are
-        // TFC y, so `- MIN_Y` turns them into engine y; local y 127 is sea level.
-        let ground = generator.generate(0, 0).height(0, 2) - MIN_Y;
-        let eye = ground.max(127) as f32 + 3.0;
+        let mut camera = Camera::new(Point3::from(start));
+        if let Some(saved) = saved {
+            camera.yaw = saved.yaw;
+            camera.pitch = saved.pitch;
+        } else {
+            // Stand just above whatever's at the origin (ground, a plant or the sea). Engine
+            // y 127 is sea level, so the camera never starts underwater.
+            let ground = world.top_block_y(0, 2).unwrap_or(0);
+            camera.position.y = ground.max(127) as f32 + 3.0;
+        }
 
         Self {
-            camera: Camera::new(Point3::new(0.0, eye, 2.0)),
+            camera,
             world,
-            gen_scheduler: GenScheduler::new(generator),
+            seed,
             wants_capture: true,
-            mesh_scheduler: MeshScheduler::new(),
-            light_scheduler: LightScheduler::new(),
             hotbar: [
                 Some(BlockId::Stone),
-                Some(BlockId::Dirt),
-                Some(BlockId::Grass),
+                Some(BlockId::DIRT),
+                Some(BlockId::GRASS),
                 Some(BlockId::Lamp),
                 Some(BlockId::Sand),
                 Some(BlockId::Rock(
@@ -179,11 +176,33 @@ impl Game {
                 Some(BlockId::Snow),
                 Some(BlockId::Ice),
             ],
-            selected: 0,
-            time: TimeOfDay::NOON,
+            tool: Tool::HAND,
+            breaking: Breaking::default(),
+            break_armed: false,
+            selected: saved.map_or(0, |saved| saved.selected.min(HOTBAR_SLOTS - 1)),
+            calendar: saved.map_or_else(|| Calendar::new(STEPS_PER_SECOND), |saved| saved.calendar),
+            weather: LocalWeather::new(seed),
+            steps: 0,
             scroll_remainder: 0.0,
+            show_debug: false,
         }
     }
+
+    /// Saves the game: the world's changes, where the player is, and the time. Does nothing if
+    /// the game has no folder. Happens by itself every [`STEPS_PER_SAVE`] steps.
+    pub fn save(&mut self) {
+        let saved = SavedGame {
+            seed: self.seed,
+            calendar: self.calendar,
+            eye: self.camera.position.into(),
+            yaw: self.camera.yaw,
+            pitch: self.camera.pitch,
+            selected: self.selected,
+        };
+        self.world.save_file(save::FILE, saved.to_bytes());
+        time_if_slow!("saving", 2.0, self.world.save());
+    }
+
     /// Changes the selected hotbar slot: the scroll wheel moves it along the row (up
     /// goes left, as in Minecraft), and the number keys jump straight to a slot.
     ///
@@ -212,35 +231,53 @@ impl Game {
     /// isn't loaded can't be targeted. Used for breaking, placing and the outline,
     /// so all three always agree.
     fn target(&self) -> Option<RayHit> {
-        raycast(
+        self.world.raycast(
             self.camera.position.into(),
             self.camera.forward().into(),
             REACH,
-            |p| self.world.block(p).is_some_and(|b| b != BlockId::Air),
         )
     }
 
-    /// Whether an edit at `world_pos` is safe to make right now.
+    /// Breaks the targeted block, leaving air, or water if the block was standing in it
+    /// (see [`World::remove_block`]).
     ///
-    /// A relight in flight near an edit would overwrite the edit's light with a
-    /// snapshot taken before it. Rare, and a retry a frame later is fine.
-    ///
-    /// * `world_pos`: The block position about to change.
-    fn can_edit(&self, world_pos: [i32; 3]) -> bool {
-        let (chunk, _) = split_world_pos(world_pos);
-        !self.light_scheduler.conflicts(chunk)
-    }
-
-    /// Breaks the targeted block, replacing it with air.
-    ///
-    /// Does nothing if nothing is in reach, or if a relight nearby makes the edit
-    /// unsafe (see [`Game::can_edit`]).
+    /// Does nothing if nothing is in reach, or if the world can't take the edit this
+    /// frame (see [`World::set_block`]): the click is simply lost, as before.
     fn break_block(&mut self) {
         let Some(hit) = self.target() else { return };
-        if !self.can_edit(hit.block) {
-            return;
+        let _ = self.world.remove_block(hit.block);
+    }
+
+    /// What the player is aiming at, and how long it takes to break with the tool in hand.
+    ///
+    /// Returns `None` if nothing loaded is in reach.
+    fn aim(&self) -> Option<Aim> {
+        let hit = self.target()?;
+        let block = self.world.block(hit.block)?;
+        Some(Aim {
+            cell: hit.block,
+            block,
+            seconds: block.break_cost().map(|cost| self.tool.seconds_for(cost)),
+        })
+    }
+
+    /// Carries on breaking the block under the crosshair, if the button is down: cracks it
+    /// a little more, or removes it when its time is up.
+    ///
+    /// * `input`: The input state for this step.
+    /// * `dt`: The length of the step, in seconds.
+    /// * `can_edit`: Whether the mouse was already grabbed before this step (see
+    ///   [`Game::update`]).
+    fn update_breaking(&mut self, input: &InputState, dt: f32, can_edit: bool) {
+        let pressed = can_edit && input.mouse_pressed(MouseButton::Left);
+        let down = can_edit && input.mouse_down(MouseButton::Left);
+        // A click that's over within the step still counts for that step.
+        let held = (down || pressed) && (pressed || self.break_armed);
+        self.break_armed = held;
+        let aim = self.aim();
+        if self.breaking.update(dt, held, pressed, aim) == Outcome::Broken {
+            self.break_block();
         }
-        self.world.set_block(hit.block, BlockId::Air);
     }
 
     /// The block in the selected hotbar slot, or `None` if that slot is empty.
@@ -250,9 +287,9 @@ impl Game {
 
     /// Places the selected block against the face of the targeted block.
     ///
-    /// Does nothing if nothing is in reach, if the space isn't loaded and empty, if
-    /// it's the cell the camera is in, or if a relight nearby makes the edit unsafe
-    /// (see [`Game::can_edit`]).
+    /// Does nothing if nothing is in reach, if the space isn't loaded and open (air, water or lava), if
+    /// it's the cell the camera is in, or if the world can't take the edit this frame
+    /// (see [`World::set_block`]).
     fn place_block(&mut self) {
         let Some(hit) = self.target() else { return };
         let Some(block) = self.selected_block() else {
@@ -263,7 +300,9 @@ impl Game {
             hit.block[1] + hit.normal[1],
             hit.block[2] + hit.normal[2],
         ];
-        if self.world.block(cell) != Some(BlockId::Air) {
+        // Water and lava give way to a block, as in Minecraft.
+        let open = |block: BlockId| block == BlockId::Air || block.liquid().is_some();
+        if !self.world.block(cell).is_some_and(open) {
             return;
         }
         let eye = self.camera.position;
@@ -276,95 +315,9 @@ impl Game {
         {
             return;
         }
-        if !self.can_edit(cell) {
-            return;
-        }
-        self.world.set_block(cell, block);
+        let _ = self.world.set_block(cell, block);
     }
 
-    /// Keeps the square of chunks around the camera loaded: inserts chunks the workers
-    /// have finished generating (unlit; `update_lighting` lights them), asks for missing
-    /// ones nearest first, and unloads the ones beyond [`UNLOAD_RADIUS`].
-    ///
-    /// Generation happens on worker threads, so a chunk asked for this frame arrives in
-    /// a later one. At most [`MAX_INSERTS_PER_FRAME`] are inserted per call and
-    /// [`MAX_GEN_IN_FLIGHT`] generate at once. Only the chunk layer at y = 0 is loaded.
-    fn update_loaded_chunks(&mut self) {
-        let camera_chunk = self.camera_chunk();
-        let [cam_chunk_x, _, cam_chunk_z] = camera_chunk;
-        let in_range = |pos: ChunkPos| {
-            (pos[0] - cam_chunk_x).abs() <= UNLOAD_RADIUS
-                && (pos[2] - cam_chunk_z).abs() <= UNLOAD_RADIUS
-        };
-
-        // Insert what's finished, unless the camera has moved away from it meanwhile.
-        for result in self.gen_scheduler.poll(MAX_INSERTS_PER_FRAME) {
-            if in_range(result.pos) && !self.world.contains(result.pos) {
-                self.world.insert_chunk(result.pos, result.chunk);
-            }
-        }
-
-        // Ask for what's missing, nearest first, skipping anything already on its way.
-        let mut missing: Vec<ChunkPos> = Vec::new();
-        for dz in -LOAD_RADIUS..=LOAD_RADIUS {
-            for dx in -LOAD_RADIUS..=LOAD_RADIUS {
-                let pos: ChunkPos = [cam_chunk_x + dx, 0, cam_chunk_z + dz];
-                if !self.world.contains(pos) && !self.gen_scheduler.is_in_flight(pos) {
-                    missing.push(pos);
-                }
-            }
-        }
-        missing.sort_by_key(|p| chunk_dist2(*p, camera_chunk));
-
-        let room = MAX_GEN_IN_FLIGHT.saturating_sub(self.gen_scheduler.in_flight_count());
-        for pos in missing.into_iter().take(room) {
-            self.gen_scheduler.submit(pos);
-        }
-
-        let to_remove: Vec<ChunkPos> = self
-            .world
-            .chunk_positions()
-            .filter(|&pos| !in_range(pos))
-            .collect();
-        for pos in to_remove {
-            self.world.remove_chunk(pos);
-        }
-        self.gen_scheduler.forget(|x, z| {
-            (x - cam_chunk_x).abs() <= UNLOAD_RADIUS + 1
-                && (z - cam_chunk_z).abs() <= UNLOAD_RADIUS + 1
-        });
-    }
-    /// Applies finished relights, then starts new ones for unlit chunks, nearest first.
-    /// A relight is only started when no running one overlaps it: overlapping relights
-    /// would race, and the light they miss is never recomputed.
-    ///
-    /// Both halves share [`LIGHT_BUDGET`] of main-thread time per call, checked before
-    /// each step, so a frame takes on only as much as fits (one step can still overrun).
-    fn update_lighting(&mut self) {
-        let start = std::time::Instant::now();
-
-        while start.elapsed() < LIGHT_BUDGET {
-            let Some(result) = self.light_scheduler.poll(1).pop() else {
-                break; // nothing else has finished
-            };
-            self.world.apply_light_result(result);
-        }
-
-        let camera_chunk = self.camera_chunk();
-        for pos in self.world.nearest_unlit(camera_chunk, usize::MAX) {
-            if start.elapsed() >= LIGHT_BUDGET {
-                break;
-            }
-            if self.light_scheduler.conflicts(pos) {
-                continue; // stays unlit; tried again next frame
-            }
-            self.world.clear_unlit(pos);
-            let Some(job) = self.world.light_job(pos) else {
-                continue; // unloaded since it was queued
-            };
-            self.light_scheduler.submit(job);
-        }
-    }
     /// Whether the game wants the mouse grabbed.
     ///
     /// The app combines this with whether the window has focus to decide whether to
@@ -374,45 +327,107 @@ impl Game {
     }
     /// Everything the renderer needs to draw the current state, as a plain-data copy.
     ///
-    /// Only chunks that might be in view are listed as visible: loaded chunks whose
-    /// box is entirely outside the camera's view frustum are left out, so the
-    /// renderer doesn't draw them. (Their meshes are still built, so turning around
+    /// Only sections that might be in view are listed as visible: sections with a mesh
+    /// whose box is entirely outside the camera's view frustum are left out, so the
+    /// renderer doesn't draw them. (Their meshes stay on the GPU, so turning around
     /// doesn't wait for them.) The targeted block is only set while the mouse is
     /// captured, so no outline shows while the cursor is free.
     ///
+    /// The debug screen's lines are only built while it's showing.
+    ///
     /// * `window`: The window's current size, for the aspect ratio.
-    pub fn snapshot(&self, window: &WindowInfo) -> FrameSnapshot {
+    /// * `frame`: The last second's frame timing, for the debug screen.
+    /// * `gpu`: What the renderer holds, for the debug screen.
+    pub fn snapshot(
+        &self,
+        window: &WindowInfo,
+        frame: Option<FrameSummary>,
+        gpu: GpuStats,
+    ) -> FrameSnapshot {
         let aspect = window.size.0 as f32 / window.size.1 as f32;
         let view_proj = self.camera.view_proj(aspect);
         let frustum = Frustum::from_view_proj(view_proj);
+        let visible_sections: Vec<SectionPos> = self
+            .world
+            .drawn_sections()
+            .filter(|&pos| {
+                let (min, max) = section_bounds(pos);
+                frustum.intersects_aabb(min, max)
+            })
+            .collect();
+        let debug_lines = if self.show_debug {
+            debug::lines(&self.debug_info(frame, gpu, visible_sections.len()))
+        } else {
+            Vec::new()
+        };
+        let time = self.calendar.time_of_day();
+        let weather = self.weather.snapshot();
         FrameSnapshot {
             view_proj,
-            visible_chunks: self
-                .world
-                .chunk_positions()
-                .filter(|&pos| {
-                    let (min, max) = chunk_bounds(pos);
-                    frustum.intersects_aabb(min, max)
-                })
-                .collect(),
+            visible_sections,
             target_block: if self.wants_capture {
                 self.target().map(|hit| hit.block)
             } else {
                 None
             },
-            daylight: self.time.daylight(),
-            sky_colour: self.time.sky_colour(),
-            sun_direction: self.time.sun_direction(),
+            crack: self.breaking.crack(),
+            daylight: dim(time.daylight(), weather.level),
+            sky_colour: cloud_over(time.sky_colour(), weather.level),
+            sun_direction: time.sun_direction(),
+            time_of_year: self.calendar.fraction_of_year(),
+            warmth_of_year: self.calendar.warmth_of_year(),
             hud: HudSnapshot {
                 hotbar: self.hotbar,
                 selected: self.selected,
             },
             eye: self.camera.position.into(),
             fog: FogSnapshot {
-                colour: self.time.horizon_colour(),
+                colour: cloud_over(time.horizon_colour(), weather.level),
                 start: FOG_END * FOG_START_FRACTION,
                 end: FOG_END,
             },
+            weather,
+            debug_lines,
+            ui_scale: window.scale_factor as f32,
+        }
+    }
+
+    /// Gathers what the debug screen shows this frame.
+    ///
+    /// * `frame`: The last second's frame timing.
+    /// * `gpu`: What the renderer holds.
+    /// * `visible_sections`: How many sections with something to draw are in view.
+    fn debug_info(
+        &self,
+        frame: Option<FrameSummary>,
+        gpu: GpuStats,
+        visible_sections: usize,
+    ) -> DebugInfo {
+        let eye = self.camera.position;
+        let (x, z) = (eye.x.floor() as i32, eye.z.floor() as i32);
+        DebugInfo {
+            eye: eye.into(),
+            yaw: self.camera.yaw,
+            pitch: self.camera.pitch,
+            frame,
+            world: self.world.stats(),
+            gpu,
+            visible_sections,
+            climate: self.world.climate_at(x, z),
+            weather: self.world.climate_at(x, z).map(|climate| {
+                self.weather
+                    .now(&climate, eye.y.floor() as i32, z, &self.calendar)
+            }),
+            forest: self.world.forest_type_at(x, z),
+            date: self.calendar.date(),
+            // Unlike the outline, shown even while the mouse is free.
+            target: self.target().and_then(|hit| {
+                Some(Target {
+                    block: self.world.block(hit.block)?,
+                    pos: hit.block,
+                    normal: hit.normal,
+                })
+            }),
         }
     }
 
@@ -425,6 +440,10 @@ impl Game {
     /// * `dt`: The length of the step, in seconds.
     pub fn update(&mut self, input: &InputState, dt: f32) {
         let was_capturing = self.wants_capture; // before a click can change it
+
+        if input.key_pressed(Key::F3) {
+            self.show_debug = !self.show_debug;
+        }
 
         // Escape releases the mouse; a left click grabs it again.
         if input.key_pressed(Key::Escape) {
@@ -443,14 +462,11 @@ impl Game {
 
         // Edit blocks. Needs the mouse to have been grabbed BEFORE this frame, so the
         // click that re-grabs it doesn't also break the block you're facing.
-        if was_capturing && self.wants_capture {
-            if input.mouse_pressed(MouseButton::Left) {
-                self.break_block();
-            }
-            if input.mouse_pressed(MouseButton::Right) {
-                self.place_block();
-            }
+        let can_edit = was_capturing && self.wants_capture;
+        if can_edit && input.mouse_pressed(MouseButton::Right) {
+            self.place_block();
         }
+        self.update_breaking(input, dt, can_edit);
 
         let forward = axis(input, Key::W, Key::S);
         let strafe = axis(input, Key::D, Key::A);
@@ -466,124 +482,41 @@ impl Game {
         } else {
             1
         };
-        self.time.advance(step);
+        self.calendar.step(step);
+        // Water and lava go at the speed of the game, not of the clock: T doesn't hurry them.
+        self.steps += 1;
+        if self
+            .steps
+            .is_multiple_of(STEPS_PER_SECOND / TICKS_PER_SECOND)
+        {
+            self.world.tick_fluids();
+            self.weather
+                .tick(&self.world, self.camera.position.into(), &self.calendar);
+        }
+        if self.steps.is_multiple_of(STEPS_PER_SAVE) {
+            self.save();
+        }
+        if input.key_pressed(Key::Y) {
+            self.calendar.skip_days(self.calendar.days_in_month());
+        }
     }
 
-    /// One frame of world upkeep: load and light chunks, start meshing the ones that are
-    /// ready, and collect finished meshes for the renderer.
+    /// One frame of world upkeep, around the camera: see [`World::update`].
     ///
-    /// A dirty chunk is held back while a chunk near it is waiting for light or being
-    /// lit, since its mesh reads their light. Stale results (for a chunk that has
-    /// changed or been unloaded since the job started) are dropped. A chunk that has
-    /// been unloaded produces an update with no mesh, so the renderer frees its GPU
-    /// buffers.
-    ///
-    /// Returns the mesh changes for the renderer to apply: new meshes for a chunk, or a
-    /// removal (see [`MeshUpdate`]).
+    /// Returns the mesh changes for the renderer to apply (see [`MeshUpdate`]).
     pub fn update_world(&mut self) -> Vec<MeshUpdate> {
-        time_if_slow!("load chunks", 2.0, self.update_loaded_chunks());
-        time_if_slow!("lighting", 2.0, self.update_lighting());
-
-        let mut updates = Vec::new();
-        let camera_chunk = self.camera_chunk();
-
-        let available = MAX_IN_FLIGHT.saturating_sub(self.mesh_scheduler.in_flight_count());
-        let mut submitted = 0;
-        let candidates = self.world.nearest_dirty(camera_chunk, usize::MAX, |_| true);
-
-        for pos in candidates {
-            if !self.world.contains(pos) {
-                self.world.clear_dirty(pos);
-                updates.push(MeshUpdate::removed(pos));
-                continue;
-            }
-
-            // Not ready: a chunk near this one is still waiting for, or having, its
-            // light computed. It stays dirty and is tried again next frame.
-            if self.world.unlit_within(pos, LIGHT_INTERACTION_RADIUS)
-                || self.light_scheduler.conflicts(pos)
-            {
-                continue;
-            }
-
-            if self.mesh_scheduler.is_in_flight(pos) {
-                continue;
-            }
-            if submitted >= available {
-                break;
-            }
-
-            self.world.clear_dirty(pos);
-
-            let version = self.world.version(pos).unwrap();
-            let input = self.world.mesh_input(pos).unwrap();
-            self.mesh_scheduler.submit(MeshJob {
-                pos,
-                version,
-                input,
-            });
-            submitted += 1;
-        }
-
-        let results = self.mesh_scheduler.poll(MAX_UPLOADS_PER_FRAME);
-        for result in results {
-            if !self.world.contains(result.pos) {
-                continue;
-            }
-            if self.world.version(result.pos) != Some(result.version) {
-                continue;
-            }
-            updates.push(MeshUpdate::from_mesh(result.pos, result.mesh));
-        }
-
-        updates
-    }
-
-    /// The chunk the camera is in. Only x and z vary: the world is one chunk high.
-    fn camera_chunk(&self) -> ChunkPos {
-        [
-            (self.camera.position.x / CHUNK_X as f32).floor() as i32,
-            0,
-            (self.camera.position.z / CHUNK_Z as f32).floor() as i32,
-        ]
+        self.world.set_plant_season(self.calendar.plant_season());
+        self.world.update(self.camera.position.into())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::blocks::hardness::Material;
     use crate::world::chunk::Chunk;
+    use crate::world::save::tests::Folder;
     use std::f32::consts::FRAC_PI_2;
-
-    const LOAD_SIDE: i32 = 2 * LOAD_RADIUS + 1;
-
-    /// Runs frames until chunk loading has caught up: nothing generating, nothing
-    /// missing and nothing left to unload. Generation is on worker threads, so this
-    /// waits for them (with a generous timeout so a bug fails rather than hangs).
-    fn settle(game: &mut Game) {
-        let start = std::time::Instant::now();
-        loop {
-            game.update_loaded_chunks();
-            let [cx, _, cz] = game.camera_chunk();
-            let all_in = (-LOAD_RADIUS..=LOAD_RADIUS).all(|dz| {
-                (-LOAD_RADIUS..=LOAD_RADIUS).all(|dx| game.world.contains([cx + dx, 0, cz + dz]))
-            });
-            if all_in && game.gen_scheduler.in_flight_count() == 0 {
-                // One more frame, so anything now out of range is unloaded.
-                game.update_loaded_chunks();
-                return;
-            }
-            assert!(
-                start.elapsed() < std::time::Duration::from_secs(120),
-                "chunk loading never settled"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-    }
-
-    fn loaded(game: &Game) -> usize {
-        game.world.chunk_positions().count()
-    }
 
     fn holding(keys: &[Key]) -> InputState {
         let mut input = InputState::default();
@@ -605,32 +538,41 @@ mod tests {
     }
 
     #[test]
-    fn chunk_bounds_cover_the_chunk_in_world_blocks() {
-        let (min, max) = chunk_bounds([-1, 0, 2]);
-        assert_eq!(min, [-(CHUNK_X as f32), 0.0, 2.0 * CHUNK_Z as f32]);
-        assert_eq!(max, [0.0, CHUNK_Y as f32, 3.0 * CHUNK_Z as f32]);
+    fn section_bounds_cover_the_section_and_a_block_round_it() {
+        let (min, max) = section_bounds([-1, 2, 2]);
+        assert_eq!(min, [-17.0, 31.0, 31.0]);
+        assert_eq!(max, [1.0, 49.0, 49.0]);
     }
 
     #[test]
-    fn camera_chunk_floors_negative_positions() {
-        // `as i32` alone would truncate -0.5 to chunk 0; it belongs to chunk -1.
-        let mut game = Game::new();
-        game.camera.position = Point3::new(-0.5, 100.0, -(CHUNK_Z as f32) - 0.5);
-        assert_eq!(game.camera_chunk(), [-1, 0, -2]);
+    fn a_game_goes_on_where_it_was_left() {
+        let folder = Folder::new("game");
+        let open = || Game::new(Some(folder.0.clone()));
+        let mut game = open();
+        game.camera.position = Point3::new(70.5, 190.0, -20.25);
+        game.camera.yaw = 1.25;
+        game.selected = 4;
+        game.calendar.skip_days(11);
+        // A chunk built in, at the point the game will start from next time.
+        game.world = World::new(WORLD_SEED, [70.5, 190.0, -20.25], Some(folder.0.clone()));
+        game.world.set_block([70, 200, -20], BlockId::Lamp).unwrap();
+        game.save();
+        let calendar = game.calendar;
+        drop(game); // waits for the files
 
-        game.camera.position = Point3::new(CHUNK_X as f32, 100.0, 0.0);
-        assert_eq!(
-            game.camera_chunk(),
-            [1, 0, 0],
-            "a chunk's lower edge is inside it"
-        );
+        let game = open();
+        assert_eq!(game.camera.position, Point3::new(70.5, 190.0, -20.25));
+        assert_eq!((game.camera.yaw, game.selected), (1.25, 4));
+        assert_eq!(game.calendar, calendar);
+        assert_eq!(game.world.block([70, 200, -20]), Some(BlockId::Lamp));
+        assert_eq!(game.world.block([71, 200, -20]), Some(BlockId::Air));
     }
 
     // Movement and looking
 
     #[test]
     fn w_held_moves_forward() {
-        let mut game = Game::new();
+        let mut game = Game::new(None);
         let start_z = game.camera.position[2];
         game.update(&holding(&[Key::W]), 0.1);
         assert!(game.camera.position[2] < start_z);
@@ -638,7 +580,7 @@ mod tests {
 
     #[test]
     fn d_held_strafes_right() {
-        let mut game = Game::new();
+        let mut game = Game::new(None);
         let start_x = game.camera.position[0];
         game.update(&holding(&[Key::D]), 0.1);
         assert!(game.camera.position[0] > start_x);
@@ -646,7 +588,7 @@ mod tests {
 
     #[test]
     fn forward_follows_the_camera_yaw() {
-        let mut game = Game::new();
+        let mut game = Game::new(None);
         game.camera.yaw = FRAC_PI_2; // facing +x
         let start = game.camera.position;
         game.update(&holding(&[Key::W]), 0.1);
@@ -656,19 +598,19 @@ mod tests {
 
     #[test]
     fn space_rises_and_shift_sinks() {
-        let mut game = Game::new();
+        let mut game = Game::new(None);
         let start_y = game.camera.position.y;
         game.update(&holding(&[Key::Space]), 0.1);
         assert!(game.camera.position.y > start_y);
 
-        let mut game = Game::new();
+        let mut game = Game::new(None);
         game.update(&holding(&[Key::LShift]), 0.1);
         assert!(game.camera.position.y < start_y);
     }
 
     #[test]
     fn mouse_delta_turns_camera() {
-        let mut game = Game::new();
+        let mut game = Game::new(None);
         let mut input = InputState::default();
         input.on_mouse_motion(100.0, 0.0);
         game.update(&input, 0.016);
@@ -678,7 +620,7 @@ mod tests {
     #[test]
     fn pitch_stops_short_of_straight_up_and_down() {
         // At exactly +-90 degrees the view matrix degenerates (see camera.rs).
-        let mut game = Game::new();
+        let mut game = Game::new(None);
         let mut input = InputState::default();
         input.on_mouse_motion(0.0, 1e6);
         game.update(&input, 0.016);
@@ -692,7 +634,7 @@ mod tests {
 
     #[test]
     fn the_free_mouse_does_not_turn_the_camera() {
-        let mut game = Game::new();
+        let mut game = Game::new(None);
         game.wants_capture = false;
         let mut input = InputState::default();
         input.on_mouse_motion(100.0, 100.0);
@@ -702,7 +644,7 @@ mod tests {
 
     #[test]
     fn escape_releases_and_click_recaptures() {
-        let mut game = Game::new();
+        let mut game = Game::new(None);
         let mut input = InputState::default();
 
         input.on_key(Key::Escape, true);
@@ -719,29 +661,88 @@ mod tests {
 
     #[test]
     fn holding_t_fast_forwards_the_clock() {
-        let mut game = Game::new();
+        let mut game = Game::new(None);
         game.update(&InputState::default(), 0.016);
-        let mut expected = TimeOfDay::NOON;
-        expected.advance(1);
-        assert_eq!(game.time, expected);
+        let mut expected = Calendar::new(STEPS_PER_SECOND);
+        expected.step(1);
+        assert_eq!(game.calendar, expected);
 
         game.update(&holding(&[Key::T]), 0.016);
-        expected.advance(FAST_FORWARD);
-        assert_eq!(game.time, expected);
+        expected.step(FAST_FORWARD);
+        assert_eq!(game.calendar, expected);
+    }
+
+    #[test]
+    fn pressing_y_skips_a_month() {
+        let mut game = Game::new(None);
+        let mut input = InputState::default();
+        input.on_key(Key::Y, true);
+        game.update(&input, 0.016);
+        let date = game.calendar.date();
+        assert_eq!(
+            (date.month, date.day),
+            (crate::world::calendar::Month::July, 1)
+        );
+    }
+
+    // Debug screen
+
+    #[test]
+    fn f3_toggles_the_debug_screen() {
+        let mut game = Game::new(None);
+        let window = WindowInfo {
+            size: (800, 600),
+            scale_factor: 1.0,
+            focused: true,
+        };
+        assert!(
+            game.snapshot(&window, None, GpuStats::default())
+                .debug_lines
+                .is_empty()
+        );
+
+        let mut input = holding(&[Key::F3]);
+        game.update(&input, 0.016);
+        assert!(
+            !game
+                .snapshot(&window, None, GpuStats::default())
+                .debug_lines
+                .is_empty()
+        );
+
+        // Held down: not a new press, so it stays on.
+        input.end_tick();
+        game.update(&input, 0.016);
+        assert!(
+            !game
+                .snapshot(&window, None, GpuStats::default())
+                .debug_lines
+                .is_empty()
+        );
+
+        input.on_key(Key::F3, false);
+        input.end_tick();
+        input.on_key(Key::F3, true);
+        game.update(&input, 0.016);
+        assert!(
+            game.snapshot(&window, None, GpuStats::default())
+                .debug_lines
+                .is_empty()
+        );
     }
 
     // Hotbar
 
     #[test]
     fn number_keys_jump_to_their_slot() {
-        let mut game = Game::new();
+        let mut game = Game::new(None);
         game.update(&holding(&[Key::NUMBERS[4]]), 0.016);
         assert_eq!(game.selected, 4);
     }
 
     #[test]
     fn small_scrolls_add_up_to_a_step() {
-        let mut game = Game::new();
+        let mut game = Game::new(None);
         let mut input = InputState::default();
         for _ in 0..2 {
             input.on_scroll(0.4);
@@ -777,9 +778,8 @@ mod tests {
                 }
             }
         }
-        let mut game = Game::new();
-        game.world = World::new();
-        game.world.insert_chunk([0, 0, 0], chunk);
+        let mut game = Game::new(None);
+        game.world = World::with_chunks([([0, 0, 0], chunk)]);
         game.camera.position = Point3::new(8.5, eye_y, 8.5);
         game.camera.pitch = -1.55;
         game
@@ -811,7 +811,7 @@ mod tests {
         let mut game = flat_game(GROUND as f32 + 2.5);
         game.selected = 1; // dirt
         game.place_block();
-        assert_eq!(game.world.block(ABOVE_TOP), Some(BlockId::Dirt));
+        assert_eq!(game.world.block(ABOVE_TOP), Some(BlockId::DIRT));
     }
 
     #[test]
@@ -833,6 +833,7 @@ mod tests {
     #[test]
     fn the_click_that_recaptures_the_mouse_does_not_break_a_block() {
         let mut game = flat_game(GROUND as f32 + 2.5);
+        game.tool = Tool::HAND.with_speed(Material::Stone, 1000.0);
         game.wants_capture = false;
         let mut input = InputState::default();
 
@@ -849,84 +850,64 @@ mod tests {
         assert_eq!(game.world.block(TOP), Some(BlockId::Air));
     }
 
-    // Chunk loading
-
     #[test]
-    fn the_first_frame_asks_for_the_nearest_chunks() {
-        let mut game = Game::new(); // only [0, 0, 0] is loaded
-        game.update_loaded_chunks();
-        // Nothing arrives in the same frame: generation is on worker threads.
-        assert_eq!(loaded(&game), 1);
-        assert_eq!(game.gen_scheduler.in_flight_count(), MAX_GEN_IN_FLIGHT);
-        for pos in [[1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1]] {
-            assert!(
-                game.gen_scheduler.is_in_flight(pos),
-                "neighbour {pos:?} asked for first"
-            );
+    fn stone_takes_time_to_break_by_hand_and_cracks_as_it_goes() {
+        let mut game = flat_game(GROUND as f32 + 2.5);
+        let mut input = InputState::default();
+        input.on_mouse_button(MouseButton::Left, true);
+        game.update(&input, 0.1);
+        assert_eq!(
+            game.world.block(TOP),
+            Some(BlockId::Stone),
+            "not on the click"
+        );
+        assert_eq!(game.breaking.crack().map(|crack| crack.cell), Some(TOP));
+
+        input.end_tick();
+        let mut seconds = 0.1;
+        while game.world.block(TOP) == Some(BlockId::Stone) {
+            game.update(&input, 0.1);
+            seconds += 0.1;
+            assert!(seconds < 9.0, "never broke");
         }
-        assert!(
-            !game.gen_scheduler.is_in_flight([LOAD_RADIUS, 0, 0]),
-            "far chunks wait their turn"
-        );
-        assert!(
-            !game.gen_scheduler.is_in_flight([0, 0, 0]),
-            "already loaded"
-        );
+        assert!((7.0..8.0).contains(&seconds), "{seconds}");
+        assert_eq!(game.breaking.crack(), None, "the cracks go with the block");
     }
 
     #[test]
-    fn finished_chunks_are_inserted_a_few_per_frame() {
-        let mut game = Game::new();
-        game.update_loaded_chunks();
-        // Give the workers time to finish everything they were given.
-        let start = std::time::Instant::now();
-        while game.gen_scheduler.in_flight_count() > 0 {
-            game.update_loaded_chunks();
-            assert!(start.elapsed() < std::time::Duration::from_secs(60));
-            std::thread::sleep(std::time::Duration::from_millis(1));
+    fn a_better_tool_breaks_faster() {
+        let mut game = flat_game(GROUND as f32 + 2.5);
+        game.tool = Tool::HAND.with_speed(Material::Stone, 5.0);
+        let mut input = InputState::default();
+        input.on_mouse_button(MouseButton::Left, true);
+        for _ in 0..16 {
+            game.update(&input, 0.1);
+            input.end_tick();
         }
-        assert!(loaded(&game) > 1, "finished chunks get inserted");
-        assert!(game.world.contains([1, 0, 0]));
+        assert_eq!(game.world.block(TOP), Some(BlockId::Air));
     }
 
     #[test]
-    fn loads_a_square_around_the_camera() {
-        let mut game = Game::new();
-        settle(&mut game);
-        assert_eq!(loaded(&game), (LOAD_SIDE * LOAD_SIDE) as usize);
-        assert!(
-            game.world.contains([LOAD_RADIUS, 0, -LOAD_RADIUS]),
-            "corners are in"
-        );
-        assert!(!game.world.contains([LOAD_RADIUS + 1, 0, 0]));
+    fn letting_go_stops_the_breaking() {
+        let mut game = flat_game(GROUND as f32 + 2.5);
+        let mut input = InputState::default();
+        input.on_mouse_button(MouseButton::Left, true);
+        game.update(&input, 0.1);
+        input.end_tick();
+        input.on_mouse_button(MouseButton::Left, false);
+        game.update(&input, 0.1);
+        assert_eq!(game.breaking.crack(), None);
     }
 
     #[test]
-    fn far_chunks_are_unloaded() {
-        let mut game = Game::new();
-        settle(&mut game);
-        // Far enough that even the nearest old column (x = LOAD_RADIUS) is beyond the
-        // unload radius, so only the new square is left.
-        let chunks = LOAD_RADIUS + UNLOAD_RADIUS + 1;
-        game.camera.position.x += (chunks * CHUNK_X as i32) as f32;
-        settle(&mut game);
-        assert!(!game.world.contains([0, 0, 0]));
-        assert!(
-            !game.world.contains([LOAD_RADIUS, 0, 0]),
-            "the nearest old column is gone too"
-        );
-        assert_eq!(loaded(&game), (LOAD_SIDE * LOAD_SIDE) as usize);
-    }
-
-    #[test]
-    fn chunks_just_outside_the_load_radius_stay_loaded() {
-        let mut game = Game::new();
-        settle(&mut game);
-        game.camera.position.x += CHUNK_X as f32; // one chunk along +x
-        settle(&mut game);
-        // The x = -LOAD_RADIUS column is now one past the load radius, but inside
-        // the unload radius: still loaded, next to the newly loaded square.
-        assert!(game.world.contains([-LOAD_RADIUS, 0, 0]));
-        assert_eq!(loaded(&game), ((LOAD_SIDE + 1) * LOAD_SIDE) as usize);
+    fn holding_on_from_the_click_that_recaptures_the_mouse_does_not_start_breaking() {
+        let mut game = flat_game(GROUND as f32 + 2.5);
+        game.wants_capture = false;
+        let mut input = InputState::default();
+        input.on_mouse_button(MouseButton::Left, true);
+        game.update(&input, 0.1);
+        input.end_tick();
+        game.update(&input, 0.1);
+        assert_eq!(game.breaking.crack(), None);
     }
 }

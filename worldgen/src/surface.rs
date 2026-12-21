@@ -13,6 +13,8 @@
 //! So a shore biome has a beach strip a few blocks high, with grass on any of it that
 //! rises higher, and the sea floor goes from sand to mud as it deepens.
 //!
+//! An **ocean ridge** is new rock, so it's bare, and the mud gets thicker away from it.
+//!
 //! **Sand colours.** Beaches are yellow, red or brown in large patches (a very slow noise),
 //! with rare white or pink sand, or black and green where the rock at sea level is dark
 //! (mafic). Volcanic coasts are black, or green where it's very wet.
@@ -36,14 +38,26 @@
 //! ([`crate::fill::local_rock`]), as TFC's `RAW`, `GRAVEL` and `SAND` surface states do.
 //! So a gravel beach over basalt is basalt gravel, and a dune over chalk is white sand.
 //!
-//! **Not here yet:** soil types by climate (TFC swaps grass for snow, sand or bare gravel,
-//! and the gravel layer for rock, by rainfall and temperature), river beds, badlands,
-//! volcanic lava fields.
+//! **Soils by climate.** The grass, dirt and (on ordinary land) gravel here are stand-ins
+//! for TFC's climate-sensitive soil states: each block's own rainfall and temperature
+//! turn them into a soil's grass or dirt, snow, gravel or coarse dirt
+//! ([`crate::soil_surface`]).
+//!
+//! **Volcanoes and volcanic land** are built by [`crate::volcanic_surface`], which is
+//! asked first, **ice sheets and glaciers** by [`crate::ice_surface`], asked next, then **badlands,
+//! mesas and the like** by [`crate::dry_surface`], **burren and shilin karst** by
+//! [`crate::karst_surface`], and **patterned ground and stone circles** by
+//! [`crate::frost_surface`]. The rules here only fill in for them if they're asked directly.
+//!
+//! **Rivers** lay their own bed ([`river_bed`]) whatever biome they run through, as TFC's river
+//! biome does: [`crate::fill`] says where.
 
 use crate::{
     biome::Biome,
-    biome_noise::{clamped_map, simplex},
+    biome_noise::{OceanRidges, clamped_map, simplex},
+    blend::CHUNK_WIDTH,
     fill::{SEA_LEVEL_Y, TerrainBlock},
+    groundwater::{BaseGroundwater, MAX_GROUNDWATER},
     noise::Noise2D,
     region::{
         RegionGenerator,
@@ -67,6 +81,11 @@ use TerrainBlock as T;
 ///
 /// `depth` counts the top block, so it's always at least 1. Bare rock is
 /// `{ top: Stone, under: Stone, depth: 1 }` with no subsoil.
+///
+/// Grass and dirt here ([`TerrainBlock::GRASS`], [`TerrainBlock::DIRT`]) are stand-ins
+/// too: for TFC's climate-sensitive top and mid soil states, which pick each block's
+/// soil, snow or gravel by its climate ([`crate::soil_surface`]). If `soil` is set, so
+/// is `Gravel`: for the under state (gravel, or raw rock where it's frozen).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Surface {
     pub top: TerrainBlock,
@@ -74,6 +93,11 @@ pub struct Surface {
     pub depth: i32,
     pub subsoil: TerrainBlock,
     pub subsoil_depth: i32,
+    /// Whether its `Gravel` is TFC's `UNDER_GRAVEL` state rather than plain gravel.
+    pub soil: bool,
+    /// What its grass and dirt are where it's too dry or cold for soil: gravel, or sand in some
+    /// biomes (TFC's `TOP_GRASS_TO_SAND` and `MID_DIRT_TO_SAND`).
+    pub dry: TerrainBlock,
 }
 
 impl Surface {
@@ -85,6 +109,21 @@ impl Surface {
             depth,
             subsoil: T::Stone,
             subsoil_depth: 0,
+            soil: false,
+            dry: T::Gravel,
+        }
+    }
+
+    /// The same surface, with its gravel as TFC's `UNDER_GRAVEL` state (ordinary land).
+    pub const fn with_soil(self) -> Self {
+        Self { soil: true, ..self }
+    }
+
+    /// The same surface, with sand where it's too dry or cold for soil.
+    pub const fn with_dry_sand(self) -> Self {
+        Self {
+            dry: T::Sand,
+            ..self
         }
     }
 
@@ -105,24 +144,9 @@ impl Surface {
 
 /// No soil at all.
 pub const BARE_ROCK: Surface = Surface::new(T::Stone, T::Stone, 1);
-/// Deserts and dunes: the local rock's sand.
-pub const SAND: Surface = Surface::new(T::Sand, T::Sand, 4);
-/// The deep sea floor.
-pub const OCEAN_MUD: Surface = Surface::new(T::Mud, T::Mud, 3);
-/// Ice sheets: solid ice.
-pub const ICE_SHEET: Surface = Surface::new(T::Ice, T::Ice, 6);
-/// Snow on bare rock: glaciers and high peaks.
-pub const SNOW_CAP: Surface = Surface::new(T::Snow, T::Stone, 1);
-
-/// Above this, the ground is bare rock.
-pub const ROCK_LINE: i32 = SEA_LEVEL_Y + 110;
-/// Above this, bare rock gets snow on top.
-pub const SNOW_LINE: i32 = SEA_LEVEL_Y + 150;
 /// Ground below this is under water for the ordinary land rules (TFC's
 /// `y < seaLevel - 1`): ground level with the top layer of water keeps its grass.
 pub const UNDERWATER_BELOW: i32 = SEA_LEVEL_Y - 1;
-/// How deep a beach's sand and sandstone go.
-const BEACH_DEPTH: i32 = 4;
 /// The most blocks of dirt, or of gravel under it, ordinary land has.
 pub const MAX_SOIL_DEPTH: i32 = 5;
 
@@ -133,12 +157,15 @@ pub const MAX_SOIL_DEPTH: i32 = 5;
 pub struct ColumnClimate {
     /// Average temperature, °C.
     pub temperature: f32,
-    /// Average rainfall, mm. TFC's surface rules use "groundwater", which is rainfall
-    /// plus a boost near big rivers; the river boost isn't here yet.
+    /// Average rainfall, mm. Most of TFC's rules go by groundwater instead
+    /// ([`ColumnClimate::groundwater`]), which adds `base_groundwater`.
     pub rainfall: f32,
     /// How much rainfall swings between seasons, -1 to 1 (see
     /// [`crate::region::Point::rainfall_variance`]).
     pub rain_variance: f32,
+    /// The groundwater a big river nearby adds, mm (TFC's base groundwater, see
+    /// [`crate::groundwater`]): 0 away from rivers at least 12 blocks wide.
+    pub base_groundwater: f32,
 }
 
 impl ColumnClimate {
@@ -148,20 +175,40 @@ impl ColumnClimate {
         temperature: 10.0,
         rainfall: 250.0,
         rain_variance: 0.0,
+        base_groundwater: 0.0,
     };
+
+    /// The groundwater, mm: the rainfall plus what rivers add (TFC's
+    /// `SurfaceBuilderContext.groundWater`, which surface rules use). Not capped.
+    pub fn groundwater(&self) -> f32 {
+        self.rainfall + self.base_groundwater
+    }
+
+    /// The groundwater capped at 500 mm (TFC's `ChunkData.getAverageGroundwater`, which
+    /// climate placements, forests and colour maps use).
+    pub fn average_groundwater(&self) -> f32 {
+        self.groundwater().min(MAX_GROUNDWATER)
+    }
 }
 
-/// The climate around one chunk, from the four region grid points around it.
+/// The climate around one chunk, from the four region grid points around it, and the
+/// base groundwater of it and the 8 chunks around it.
 ///
 /// As in TFC's chunk data, a grid point's climate is taken to sit at the grid point's
 /// corner (exact grid position `(gx, gz)`), and columns blend between the four corners
-/// around them.
+/// around them. Base groundwater is per chunk ([`BaseGroundwater`]): a column reads its
+/// own chunk's, as TFC reads the chunk data of the chunk a position is in. Until it's set
+/// with [`ChunkClimate::set_base_groundwater`] it's none.
 #[derive(Clone, Copy, Debug)]
 pub struct ChunkClimate {
     /// The grid square the chunk is in: `corners[i][j]` is grid point `(gx + i, gz + j)`.
     gx: i32,
     gz: i32,
     corners: [[ColumnClimate; 2]; 2],
+    /// The chunk itself, in chunks.
+    chunk: (i32, i32),
+    /// `base[i][j]` is chunk `(chunk.0 + i - 1, chunk.1 + j - 1)`'s base groundwater.
+    base: [[BaseGroundwater; 3]; 3],
 }
 
 impl ChunkClimate {
@@ -178,6 +225,7 @@ impl ChunkClimate {
                 temperature: p.temperature,
                 rainfall: p.rainfall,
                 rain_variance: p.rainfall_variance,
+                base_groundwater: 0.0,
             }
         };
         Self {
@@ -187,19 +235,48 @@ impl ChunkClimate {
                 [at(gx, gz), at(gx, gz + 1)],
                 [at(gx + 1, gz), at(gx + 1, gz + 1)],
             ],
+            chunk: (min_x.div_euclid(CHUNK_WIDTH), min_z.div_euclid(CHUNK_WIDTH)),
+            base: [[BaseGroundwater::NONE; 3]; 3],
         }
     }
 
-    /// The same climate everywhere: for tests.
+    /// The same climate everywhere, its base groundwater included: for tests.
     pub fn uniform(climate: ColumnClimate) -> Self {
         Self {
             gx: 0,
             gz: 0,
             corners: [[climate; 2]; 2],
+            chunk: (0, 0),
+            base: [[BaseGroundwater::NONE; 3]; 3],
         }
     }
 
-    /// The climate at block column `(x, z)`, blended between the four corners.
+    /// Sets the base groundwater of the chunk or one of the 8 around it.
+    ///
+    /// * `dx`, `dz`: Which chunk, from this one: each -1, 0 or 1.
+    /// * `layer`: Its base groundwater.
+    pub fn set_base_groundwater(&mut self, dx: i32, dz: i32, layer: BaseGroundwater) {
+        assert!(
+            (-1..=1).contains(&dx) && (-1..=1).contains(&dz),
+            "not a neighbour"
+        );
+        self.base[(dx + 1) as usize][(dz + 1) as usize] = layer;
+    }
+
+    /// The base groundwater at block column `(x, z)`, from the chunk it's in: none
+    /// beyond the 8 chunks around this one.
+    fn base_groundwater(&self, x: i32, z: i32) -> f32 {
+        let dx = x.div_euclid(CHUNK_WIDTH) - self.chunk.0;
+        let dz = z.div_euclid(CHUNK_WIDTH) - self.chunk.1;
+        if (-1..=1).contains(&dx) && (-1..=1).contains(&dz) {
+            self.base[(dx + 1) as usize][(dz + 1) as usize].at(x, z)
+        } else {
+            0.0
+        }
+    }
+
+    /// The climate at block column `(x, z)`: temperature, rainfall and rain variance
+    /// blended between the four grid corners; base groundwater from its chunk's layer.
     pub fn at(&self, x: i32, z: i32) -> ColumnClimate {
         let grid = GRID_WIDTH_IN_BLOCKS as f32;
         let tx = (x as f32 / grid - self.gx as f32).clamp(0.0, 1.0);
@@ -214,6 +291,7 @@ impl ChunkClimate {
             temperature: blend(|c| c.temperature),
             rainfall: blend(|c| c.rainfall),
             rain_variance: blend(|c| c.rain_variance),
+            base_groundwater: self.base_groundwater(x, z),
         }
     }
 }
@@ -225,6 +303,9 @@ impl ChunkClimate {
 pub enum Coast {
     /// The sea itself: mixed sand and gravel in the shallows, mud below.
     Ocean,
+    /// The ridge along the middle of an ocean: bare new rock, with the mud getting thicker
+    /// away from it.
+    OceanRidge,
     /// Sandy beaches: coloured sand over sandstone.
     Sandy,
     /// Cliffs over a narrow strip of sand and gravel.
@@ -246,7 +327,8 @@ pub fn coast(biome: Biome) -> Option<Coast> {
     use Biome::*;
     Some(match biome {
         Ocean | OceanAtolls | OceanReef | DeepOcean | DeepOceanAtolls | DeepOceanTrench
-        | OceanicVolcanicArc | OceanRidge => Coast::Ocean,
+        | OceanicVolcanicArc => Coast::Ocean,
+        OceanRidge => Coast::OceanRidge,
         Shore | TidalFlats | CoastalDunes | SetbackCliffs => Coast::Sandy,
         Embayments | SeaStacks | TerraceUpper | TerraceLower => Coast::SeaCliffs,
         RockyShores | GuanoIsland => Coast::RockyShore,
@@ -261,7 +343,8 @@ pub fn coast(biome: Biome) -> Option<Coast> {
 }
 
 impl Coast {
-    /// How far above the tide line the shore's own material reaches.
+    /// How far above the tide line the shore's own material reaches, measured on dry land
+    /// by the block above the ground (so its top block is one lower).
     fn sand_height(self) -> i32 {
         match self {
             Coast::SeaCliffs
@@ -271,6 +354,17 @@ impl Coast {
             _ => 6,
         }
     }
+}
+
+/// Where on a coast a column is, by its height against the tide line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoastZone {
+    /// Well under the tide line: mud.
+    SeaFloor,
+    /// Round the tide line: the shore's own material.
+    Beach,
+    /// Above that.
+    Land,
 }
 
 /// Everything a surface rule needs to know about one column.
@@ -327,7 +421,11 @@ pub fn soil_depth(y: i32, min: i32, max: i32, slope: f64) -> i32 {
         ) as i32
     };
     let t = flatness * deep_water;
-    ((min as f64 + t * (most - min) as f64) as i32).clamp(min, most)
+    // Not `clamp`, which panics if `most` is under `min`, as it is for a cinder cone high
+    // up (its least is 4): Java's gives `most` then.
+    ((min as f64 + t * (most - min) as f64) as i32)
+        .max(min)
+        .min(most)
 }
 
 /// Biomes whose soil thins out fast on slopes (TFC gives them `NormalSurfaceBuilder.ROCKY`):
@@ -351,41 +449,197 @@ pub fn is_rocky(biome: Biome) -> bool {
         )
 }
 
-/// Ordinary land (TFC's `NormalSurfaceBuilder`), with its odd edge cases kept.
+/// The five materials TFC's `NormalSurfaceBuilder` lays a column with. Nearly every other
+/// builder is a choice of these.
+#[derive(Clone, Copy, Debug)]
+struct Soils {
+    /// The top block on land (TFC's `topState`).
+    top: TerrainBlock,
+    /// The soil under it (`midState`).
+    mid: TerrainBlock,
+    /// The second layer, and the only block on land almost too steep for any (`underState`).
+    under: TerrainBlock,
+    /// The top block and first layer under water (`underWaterState`).
+    wet: TerrainBlock,
+    /// The second layer under water, and the only block of it on steep ground
+    /// (`thinUnderWaterState`).
+    deep_wet: TerrainBlock,
+}
+
+impl Soils {
+    /// The same material throughout.
+    const fn all(block: TerrainBlock) -> Self {
+        Self {
+            top: block,
+            mid: block,
+            under: block,
+            wet: block,
+            deep_wet: block,
+        }
+    }
+}
+
+/// Grass, dirt, gravel: ordinary ground.
+const GROUND: Soils = Soils {
+    top: T::GRASS,
+    mid: T::DIRT,
+    ..Soils::all(T::Gravel)
+};
+
+/// Lays a column (TFC's `NormalSurfaceBuilder`), with its odd edge cases kept.
 ///
-/// Above water, with `first = soil_depth(height, min, 5, slope)` (`min` is -3 for rocky
-/// biomes, -1 otherwise) and `second = soil_depth(height, 0, 5, slope)`:
+/// With `first = soil_depth(height, min, 5, slope)` (`min` is -3 on rocky land, -1 on other
+/// land and under water, below [`UNDERWATER_BELOW`]) and `second = soil_depth(height, 0, 5,
+/// slope)`:
 ///
 /// ```text
-/// first < -1    bare rock
-/// first == -1   one block of gravel, then rock
-/// first == 0    grass straight on rock
-/// first > 0     grass, `first` dirt, `second` gravel, rock
+///               on land                               under water
+/// first < -1    bare rock                             (can't be)
+/// first == -1   one block of `under`, then rock       one of `deep_wet`
+/// first == 0    one block of `top`, then rock         one of `wet`
+/// first > 0     `top`, `first` of `mid`,              `wet`, `first` of `wet`,
+///               `second` of `under`, then rock        `second` of `deep_wet`
 /// ```
-///
-/// Under water (below [`UNDERWATER_BELOW`]), with `first` using -1 for every biome: one
-/// block of gravel if `first` is 0 or less, else `1 + first + second` blocks of it.
 ///
 /// The `== 0` cases skip the lower layers because TFC only moves on to the next layer
 /// after counting the current one down to zero, and a layer of zero never counts.
-fn normal(c: &SurfaceContext, rocky: bool) -> Surface {
-    let second = soil_depth(c.height, 0, MAX_SOIL_DEPTH, c.slope);
-    if c.height < UNDERWATER_BELOW {
-        let first = soil_depth(c.height, -1, MAX_SOIL_DEPTH, c.slope);
-        let depth = if first <= 0 { 1 } else { 1 + first + second };
-        return Surface::new(T::Gravel, T::Gravel, depth);
-    }
-    let first = soil_depth(
-        c.height,
-        if rocky { -3 } else { -1 },
-        MAX_SOIL_DEPTH,
-        c.slope,
-    );
+///
+/// * `c`: The column.
+/// * `rocky`: Whether its soil thins out fast on slopes ([`is_rocky`]).
+/// * `soils`: The materials.
+fn lay(c: &SurfaceContext, rocky: bool, soils: &Soils) -> Surface {
+    let wet = c.height < UNDERWATER_BELOW;
+    let (top, mid, under) = if wet {
+        (soils.wet, soils.wet, soils.deep_wet)
+    } else {
+        (soils.top, soils.mid, soils.under)
+    };
+    let least = if rocky && !wet { -3 } else { -1 };
+    let first = soil_depth(c.height, least, MAX_SOIL_DEPTH, c.slope);
     match first {
         ..-1 => BARE_ROCK,
-        -1 => Surface::new(T::Gravel, T::Gravel, 1),
-        0 => Surface::new(T::Grass, T::Dirt, 1),
-        _ => Surface::new(T::Grass, T::Dirt, 1 + first).with_subsoil(T::Gravel, second),
+        -1 => Surface::new(under, under, 1),
+        0 => Surface::new(top, mid, 1),
+        _ => {
+            let second = soil_depth(c.height, 0, MAX_SOIL_DEPTH, c.slope);
+            Surface::new(top, mid, 1 + first).with_subsoil(under, second)
+        }
+    }
+}
+
+/// Ordinary land: grass, dirt, then gravel, and all gravel under water (see [`lay`]).
+///
+/// * `c`: The column.
+/// * `rocky`: Whether its soil thins out fast on slopes ([`is_rocky`]).
+pub fn normal(c: &SurfaceContext, rocky: bool) -> Surface {
+    let surface = lay(c, rocky, &GROUND);
+    if c.height < UNDERWATER_BELOW || surface == BARE_ROCK {
+        surface
+    } else {
+        surface.with_soil()
+    }
+}
+
+/// The sea floor: fluvisol mud whatever the climate (TFC's `OCEAN_MUD` state).
+///
+/// * `c`: The column.
+fn ocean_mud(c: &SurfaceContext) -> Surface {
+    lay(c, false, &Soils::all(T::OCEAN_MUD))
+}
+
+/// Whether the banks of a biome's rivers can be sandy (TFC's
+/// `BiomeExtension.hasSandyRiverShores`).
+///
+/// * `biome`: The biome the river runs through.
+pub fn has_sandy_rivers(biome: Biome) -> bool {
+    use Biome::*;
+    matches!(
+        biome,
+        Plains
+            | Hills
+            | RiverValley
+            | RollingHills
+            | Highlands
+            | Badlands
+            | VolcanicIsland
+            | River
+            | DuneSea
+            | GrassyDunes
+            | WhorledCanyons
+            | StairStepCanyons
+            | Mesas
+            | Buttes
+            | Hoodoos
+            | TowerKarstPlains
+            | TowerKarstHills
+            | ShilinPlains
+            | ShilinCanyons
+            | ShilinHills
+            | ShilinHighlands
+            | ShilinPlateau
+            | DolinePlains
+            | DolineHills
+            | DolineRollingHills
+            | DolineHighlands
+            | CenotePlains
+            | CenoteHills
+            | CenoteRollingHills
+            | ExtremeDolinePlateau
+            | ShieldVolcanoShore
+            | OldShieldVolcanoShore
+            | Drumlins
+            | Tuyas
+            | KnobAndKettle
+            | PatternedGround
+            | InvertedPatternedGround
+            | StoneCircles
+    )
+}
+
+/// A river's bed and banks, in place of the surface of the biome it runs through (TFC's
+/// `RiverSurfaceBuilder`): gravel, with grass where the bank is nearly level and the sand of
+/// the rock at sea level where it slopes a little. Where the banks aren't sandy
+/// ([`has_sandy_rivers`]), ordinary ground.
+///
+/// * `c`: The column; its biome is the one the river runs through.
+pub fn river_bed(c: &SurfaceContext) -> Surface {
+    if !has_sandy_rivers(c.biome) {
+        return normal(c, false);
+    }
+    let top = if c.slope < 2.0 {
+        T::GRASS
+    } else if c.slope < 5.0 {
+        c.sea_level_rock.sand()
+    } else {
+        T::Gravel
+    };
+    let soils = Soils {
+        top,
+        ..Soils::all(T::Gravel)
+    };
+    lay(c, false, &soils)
+}
+
+/// The sea floor on and round an ocean ridge (TFC's `OceanRidgeSurfaceBuilder`): new rock, too
+/// young for any mud to have settled on it, then mud that gets thicker going out.
+///
+/// TFC does that by stopping the mud at a height that sinks from the sea's surface, 50 blocks
+/// from the ridge, to 20 under the floor at 200. So how far out the mud starts goes by how
+/// deep the floor is: 92 blocks for one 17 under the sea.
+///
+/// * `c`: The column, under water.
+/// * `distance`: How far it is from the ridge's middle line ([`OceanRidges::distance`]).
+fn ridge_floor(c: &SurfaceContext, distance: f64) -> Surface {
+    if distance < 50.0 {
+        return BARE_ROCK;
+    }
+    let (sea, deepest) = (f64::from(SEA_LEVEL_Y), f64::from(c.height - 20));
+    let lowest = clamped_map(distance, 50.0, 200.0, sea, deepest) as i32;
+    let depth = ocean_mud(c).total_depth().min(c.height - lowest + 1);
+    if depth < 1 {
+        BARE_ROCK
+    } else {
+        Surface::new(T::OCEAN_MUD, T::OCEAN_MUD, depth)
     }
 }
 
@@ -403,9 +657,16 @@ pub struct SurfaceNoises {
     sand_or_gravel: Box<dyn Noise2D>,
     /// Grass or mud in lowlands.
     lowland_mud: Box<dyn Noise2D>,
+    /// The ocean ridges, for how far a column is from one.
+    ridges: OceanRidges,
 }
 
 impl SurfaceNoises {
+    /// The ocean ridges, which the features on them go by too.
+    pub fn ridges(&self) -> &OceanRidges {
+        &self.ridges
+    }
+
     pub fn new(seed: u64) -> Self {
         Self {
             seed,
@@ -413,73 +674,127 @@ impl SurfaceNoises {
             sand_variant: simplex(36263276, 0).octaves(5).spread(0.0003).abs().boxed(),
             sand_or_gravel: simplex(124154, 0).octaves(3).spread(0.00002).boxed(),
             lowland_mud: simplex(seed, 0x5f_0000).octaves(2).spread(0.04).boxed(),
+            ridges: OceanRidges::new(seed),
         }
     }
 
     /// The surface for one column. Check top to bottom; the first match wins:
     ///
     /// ```text
-    /// ice sheet biome                         -> ICE_SHEET
     /// coastal biome (see `coast`)             -> by height against the tide line
     /// lowlands, salt marsh                    -> grass and mud patches
     /// mud flats, salt flats (near sea level)  -> dry mud, salt crust
-    /// under water (height < 62)               -> `normal`: gravel
-    /// height >= SNOW_LINE                     -> SNOW_CAP
-    /// height >= ROCK_LINE                     -> BARE_ROCK
-    /// glaciated                               -> SNOW_CAP
-    /// dunes                                   -> SAND
+    /// river valley                            -> `normal`, but sand where it's dry
     /// anything else                           -> `normal`: grass, dirt, gravel
     /// ```
+    ///
+    /// * `c`: The column.
     pub fn surface(&self, c: &SurfaceContext) -> Surface {
         use Biome::*;
-        let b = c.biome;
-        if b.is_ice_sheet() {
-            ICE_SHEET
-        } else if let Some(coast) = coast(b) {
-            self.coast(coast, c)
-        } else if matches!(b, Lowlands | SaltMarsh) {
-            self.lowlands(c)
-        } else if matches!(b, MudFlats | SaltFlats) {
-            flats(b, c)
-        } else if c.height < UNDERWATER_BELOW {
-            normal(c, is_rocky(b))
-        } else if c.height >= SNOW_LINE {
-            SNOW_CAP
-        } else if c.height >= ROCK_LINE {
-            BARE_ROCK
-        } else if b.is_ice_sheet_or_glaciated() {
-            SNOW_CAP
-        } else if matches!(b, DuneSea | GrassyDunes) {
-            SAND
+        match c.biome {
+            b if let Some(coast) = coast(b) => self.coast(coast, c),
+            Lowlands | SaltMarsh => self.lowlands(c),
+            MudFlats | SaltFlats => flats(c.biome, c),
+            RiverValley => normal(c, false).with_dry_sand(),
+            b => normal(c, is_rocky(b)),
+        }
+    }
+
+    /// The surface for a floor under a column's ground, in a hollow. As
+    /// [`SurfaceNoises::surface`], but a coast's material is the one its top has: TFC picks it
+    /// once a column, so the floor under a cliff is the cliff's, not the beach's.
+    ///
+    /// * `c`: The column, `height` the floor.
+    /// * `ground`: The y of the column's top solid block.
+    pub fn floor(&self, c: &SurfaceContext, ground: i32) -> Surface {
+        match coast(c.biome) {
+            Some(coast) => {
+                let top = SurfaceContext {
+                    height: ground,
+                    ..*c
+                };
+                self.coast_in(coast, self.coast_zone(coast, &top), c)
+            }
+            None => self.surface(c),
+        }
+    }
+
+    /// The tide line at a column, cut to a whole block as TFC's builders do.
+    ///
+    /// * `x`, `z`: The column.
+    pub fn tide(&self, x: i32, z: i32) -> i32 {
+        self.tide.get(x as f64, z as f64) as i32
+    }
+
+    /// Where on a coast a column is.
+    ///
+    /// * `coast`: The coast, for how high its beach goes.
+    /// * `c`: The column.
+    pub fn coast_zone(&self, coast: Coast, c: &SurfaceContext) -> CoastZone {
+        let tide = self.tide(c.x, c.z);
+        // TFC measures the sea floor by its top block, but land by the block over it.
+        let ground = if c.height < SEA_LEVEL_Y {
+            c.height
         } else {
-            normal(c, is_rocky(b))
+            c.height + 1
+        };
+        if ground < tide - 5 {
+            CoastZone::SeaFloor
+        } else if ground > tide + coast.sand_height() {
+            CoastZone::Land
+        } else {
+            CoastZone::Beach
         }
     }
 
     /// A coast (TFC's `ShoreAndOceanSurfaceBuilder.buildSurface`): mud well under the tide
     /// line, the shore's own material up to `sand_height` above it, land above that.
-    fn coast(&self, coast: Coast, c: &SurfaceContext) -> Surface {
-        // TFC truncates the tide line to a whole block.
-        let tide = self.tide.get(c.x as f64, c.z as f64) as i32;
-        if c.height < tide - 5 {
-            return OCEAN_MUD;
-        }
-        if c.height > tide + coast.sand_height() {
+    ///
+    /// * `coast`: The coast.
+    /// * `c`: The column.
+    pub fn coast(&self, coast: Coast, c: &SurfaceContext) -> Surface {
+        self.coast_in(coast, self.coast_zone(coast, c), c)
+    }
+
+    /// The surface of one zone of a coast.
+    ///
+    /// * `coast`: The coast.
+    /// * `zone`: The zone.
+    /// * `c`: The column.
+    fn coast_in(&self, coast: Coast, zone: CoastZone, c: &SurfaceContext) -> Surface {
+        match zone {
+            CoastZone::SeaFloor => {
+                return match coast {
+                    Coast::OceanRidge => {
+                        ridge_floor(c, self.ridges.distance(c.x.into(), c.z.into()))
+                    }
+                    _ => ocean_mud(c),
+                };
+            }
             // TFC hands the land above the beach to the rocky normal builder.
-            return match coast {
-                Coast::Ocean => OCEAN_MUD,
-                Coast::RockyShore => BARE_ROCK,
-                _ => normal(c, true),
-            };
+            CoastZone::Land => {
+                return match coast {
+                    Coast::Ocean => ocean_mud(c),
+                    Coast::RockyShore | Coast::OceanRidge => BARE_ROCK,
+                    _ => normal(c, true),
+                };
+            }
+            CoastZone::Beach => {}
         }
         let (top, under) = match coast {
-            Coast::Ocean | Coast::SeaCliffs => (self.shore_surface(c), self.shore_underlayer(c)),
+            Coast::Ocean | Coast::OceanRidge | Coast::SeaCliffs => {
+                (self.shore_surface(c), self.shore_underlayer(c))
+            }
             Coast::Sandy => (self.shore_sand(c), self.shore_sandstone(c)),
             Coast::RockyShore => (T::Stone, T::Stone),
             Coast::Mountains | Coast::VolcanicMountains => (T::Gravel, T::Stone),
             Coast::Volcanic | Coast::ActiveVolcanic => volcanic_sand(c),
         };
-        Surface::new(top, under, BEACH_DEPTH)
+        let soils = Soils {
+            under,
+            ..Soils::all(top)
+        };
+        lay(c, false, &soils)
     }
 
     /// The sand-colour noise at a column.
@@ -542,31 +857,33 @@ impl SurfaceNoises {
 
     /// Lowlands and salt marshes (TFC's `LowlandsSurfaceBuilder`): grass or mud in patches,
     /// with a speckle of randomness along the patch edges. Mud dries to hard mud where
-    /// it's dry. Under water: dirt or mud.
+    /// it's dry; wet mud is TFC's climate-sensitive `MUD` state ([`T::MUD`]), so it takes
+    /// the local soil (and is snow, gravel or coarse dirt where grass would be). Under
+    /// water: dirt or mud.
     fn lowlands(&self, c: &SurfaceContext) -> Surface {
         let speckle =
             Rng::from_parts(&[self.seed, c.x as u32 as u64, c.z as u32 as u64]).next_f64();
         let noise = self.lowland_mud.get(c.x as f64, c.z as f64) * 0.9 + speckle * 0.1;
-        let mud = if c.climate.rainfall < 130.0 {
+        let mud = if c.climate.groundwater() < 130.0 {
             T::DryMud
         } else {
-            T::Mud
+            T::MUD
         };
-        if c.height < UNDERWATER_BELOW {
-            let top = if noise > 0.0 { T::Dirt } else { mud };
-            Surface::new(top, mud, 3)
-        } else if noise < 0.0 {
-            Surface::new(T::Grass, mud, 4)
-        } else {
-            Surface::new(mud, mud, 4)
-        }
+        let soils = Soils {
+            top: if noise < 0.0 { T::GRASS } else { mud },
+            mid: mud,
+            under: T::DIRT,
+            wet: if noise > 0.0 { T::DIRT } else { mud },
+            deep_wet: mud,
+        };
+        lay(c, false, &soils)
     }
 }
 
 /// TFC's rare shore sand and its sandstone: pink on hot, wet coasts; on dark (mafic)
 /// rock, green where it's wet and black otherwise; white everywhere else.
 fn rare_sand(c: &SurfaceContext) -> (TerrainBlock, TerrainBlock) {
-    let wet = c.climate.rainfall > 300.0;
+    let wet = c.climate.groundwater() > 300.0;
     if wet && c.climate.temperature > 15.0 {
         (T::PinkSand, T::PinkSandstone)
     } else if c.sea_level_rock.is_mafic() {
@@ -580,9 +897,9 @@ fn rare_sand(c: &SurfaceContext) -> (TerrainBlock, TerrainBlock) {
     }
 }
 
-/// Volcanic coasts: black sand, green where it's very wet.
-fn volcanic_sand(c: &SurfaceContext) -> (TerrainBlock, TerrainBlock) {
-    if c.climate.rainfall > 420.0 {
+/// Volcanic coasts: black sand, green where it's very wet, and its sandstone.
+pub fn volcanic_sand(c: &SurfaceContext) -> (TerrainBlock, TerrainBlock) {
+    if c.climate.groundwater() > 420.0 {
         (T::GreenSand, T::GreenSandstone)
     } else {
         (T::BlackSand, T::BlackSandstone)
@@ -590,23 +907,26 @@ fn volcanic_sand(c: &SurfaceContext) -> (TerrainBlock, TerrainBlock) {
 }
 
 /// Mud and salt flats (TFC's `FlatsSurfaceBuilder`): near sea level, dry mud (or a salt
-/// crust on salt flats) over dry mud, with wet mud under water. Higher up, ordinary soil.
-///
-/// (TFC also turns the flats to soil near big rivers, where the ground is wetter. That
-/// river boost isn't here yet, so the flats are flats all the way to the river.)
+/// crust on salt flats) over dry mud, with wet mud (the climate-sensitive `MUD` state)
+/// under water. Higher up, or where a big river wets the ground (base groundwater 25 mm or
+/// more), ordinary soil, with sand where it's too dry for any.
 fn flats(biome: Biome, c: &SurfaceContext) -> Surface {
-    if c.height >= 66 {
-        return normal(c, false);
+    // TFC goes by the block over the ground.
+    if c.height >= 65 || c.climate.base_groundwater >= 25.0 {
+        return normal(c, false).with_dry_sand();
     }
-    if c.height < UNDERWATER_BELOW {
-        return Surface::new(T::Mud, T::Mud, 3);
-    }
-    let top = if biome == Biome::SaltFlats {
-        T::SaltedEarth
-    } else {
-        T::DryMud
+    let soils = Soils {
+        top: if biome == Biome::SaltFlats {
+            T::SaltedEarth
+        } else {
+            T::DryMud
+        },
+        mid: T::DryMud,
+        under: T::DryMud,
+        wet: T::MUD,
+        deep_wet: T::MUD,
     };
-    Surface::new(top, T::DryMud, 3)
+    lay(c, false, &soils)
 }
 
 #[cfg(test)]
@@ -618,6 +938,7 @@ mod tests {
         temperature: 10.0,
         rainfall: 250.0,
         rain_variance: 0.0,
+        base_groundwater: 0.0,
     };
 
     fn noises() -> SurfaceNoises {
@@ -642,6 +963,7 @@ mod tests {
                 temperature,
                 rainfall,
                 rain_variance: 0.0,
+                base_groundwater: 0.0,
             },
             ..c
         }
@@ -670,25 +992,60 @@ mod tests {
         T::GreenSandstone,
     ];
 
+    /// How much mud TFC's own `OceanRidgeSurfaceBuilder` laid, compiled and run for seed 42:
+    /// 5000 random columns agreed.
+    #[test]
+    fn ridge_floors_match_tfcs() {
+        for (height, slope, distance, mud) in [
+            (42, 4.0, 47.9240, 0),
+            (36, 9.0, 62.8182, 0),
+            (25, 9.0, 101.6038, 0),
+            (53, 20.0, 107.0287, 1),
+            (54, 11.0, 121.8359, 3),
+            (45, 9.0, 140.6482, 5),
+            (27, 4.0, 228.0454, 11),
+            (27, 20.0, 1027.6328, 1),
+        ] {
+            let c = SurfaceContext {
+                slope,
+                ..ctx(OceanRidge, height)
+            };
+            let floor = ridge_floor(&c, distance);
+            if mud == 0 {
+                assert_eq!(floor, BARE_ROCK, "{distance} out");
+            } else {
+                assert_eq!((floor.top, floor.under), (T::OCEAN_MUD, T::OCEAN_MUD));
+                assert_eq!(floor.total_depth(), mud, "{distance} out");
+            }
+        }
+    }
+
     // ---- coasts ----
 
     #[test]
-    fn a_beach_is_sand_over_sandstone_up_to_six_above_the_tide() {
+    fn a_beach_is_sand_over_sandstone_up_to_five_above_the_tide() {
         let n = noises();
         let t = tide(&n, &ctx(Shore, 0));
-        for height in t - 5..=t + 6 {
+        // TFC compares the block above the ground with six over the tide, so the sand's
+        // own top block is at most five over it.
+        for height in t - 5..=t + 5 {
             let s = n.surface(&ctx(Shore, height));
             assert!(SANDS.contains(&s.top), "{height}: {s:?}");
-            assert!(SANDSTONES.contains(&s.under), "{height}: {s:?}");
+            let below = if height < UNDERWATER_BELOW {
+                &SANDS
+            } else {
+                &SANDSTONES
+            };
+            assert!(below.contains(&s.subsoil), "{height}: {s:?}");
         }
         assert_eq!(
-            n.surface(&ctx(Shore, t + 7)).top,
-            T::Grass,
+            n.surface(&ctx(Shore, t + 6)).top,
+            T::GRASS,
             "grass above the beach"
         );
         assert_eq!(
-            n.surface(&ctx(Shore, t - 6)),
-            OCEAN_MUD,
+            n.surface(&ctx(Shore, t - 6)).top,
+            T::OCEAN_MUD,
             "mud well under the tide"
         );
     }
@@ -696,8 +1053,14 @@ mod tests {
     #[test]
     fn the_deep_sea_floor_is_mud_and_the_shallows_are_sand_or_gravel() {
         let n = noises();
-        assert_eq!(n.surface(&ctx(Ocean, 30)), OCEAN_MUD);
-        assert_eq!(n.surface(&ctx(DeepOcean, 10)), OCEAN_MUD);
+        let floor = n.surface(&ctx(Ocean, 30));
+        assert_eq!((floor.top, floor.under), (T::OCEAN_MUD, T::OCEAN_MUD));
+        assert_eq!(floor.total_depth(), 11, "one, then five, then five");
+        let steep = SurfaceContext {
+            slope: 13.0,
+            ..ctx(DeepOcean, 10)
+        };
+        assert_eq!(n.surface(&steep).total_depth(), 1);
         let t = tide(&n, &ctx(Ocean, 0));
         let shallow = n.surface(&ctx(Ocean, t - 2)).top;
         assert!(
@@ -722,8 +1085,8 @@ mod tests {
     fn sea_cliffs_only_have_a_narrow_strip_of_beach() {
         let n = noises();
         let t = tide(&n, &ctx(SeaStacks, 0));
-        assert_ne!(n.surface(&ctx(SeaStacks, t + 2)).top, T::Grass);
-        assert_eq!(n.surface(&ctx(SeaStacks, t + 3)).top, T::Grass);
+        assert_ne!(n.surface(&ctx(SeaStacks, t + 1)).top, T::GRASS);
+        assert_eq!(n.surface(&ctx(SeaStacks, t + 2)).top, T::GRASS);
     }
 
     #[test]
@@ -741,7 +1104,7 @@ mod tests {
         let dry = with(ctx(OldShieldVolcanoShore, t), 15.0, 200.0);
         let wet = with(ctx(OldShieldVolcanoShore, t), 15.0, 450.0);
         assert_eq!(n.surface(&dry).top, T::BlackSand);
-        assert_eq!(n.surface(&dry).under, T::BlackSandstone);
+        assert_eq!(n.surface(&dry).subsoil, T::BlackSandstone);
         assert_eq!(n.surface(&wet).top, T::GreenSand);
     }
 
@@ -830,8 +1193,8 @@ mod tests {
                 ..ctx(Lowlands, 64)
             };
             match n.surface(&c).top {
-                T::Grass => grass += 1,
-                T::Mud | T::DryMud => mud += 1,
+                T::GRASS => grass += 1,
+                T::MUD | T::DryMud => mud += 1,
                 other => panic!("{other:?}"),
             }
         }
@@ -851,7 +1214,7 @@ mod tests {
                 15.0,
                 100.0,
             );
-            assert_ne!(n.surface(&c).top, T::Mud, "wet mud in a dry place");
+            assert_ne!(n.surface(&c).top, T::MUD, "wet mud in a dry place");
         }
     }
 
@@ -861,12 +1224,12 @@ mod tests {
         assert_eq!(flats(MudFlats, &ctx(MudFlats, 63)).top, T::DryMud);
         assert_eq!(
             flats(SaltFlats, &ctx(SaltFlats, 58)).top,
-            T::Mud,
+            T::MUD,
             "wet mud under water"
         );
         assert_eq!(
             flats(SaltFlats, &ctx(SaltFlats, 70)).top,
-            T::Grass,
+            T::GRASS,
             "ordinary soil higher up"
         );
     }
@@ -876,25 +1239,119 @@ mod tests {
     #[test]
     fn ground_level_with_the_water_keeps_its_grass() {
         let n = noises();
-        assert_eq!(n.surface(&ctx(Plains, UNDERWATER_BELOW)).top, T::Grass);
+        assert_eq!(n.surface(&ctx(Plains, UNDERWATER_BELOW)).top, T::GRASS);
         assert_eq!(n.surface(&ctx(Plains, UNDERWATER_BELOW - 1)).top, T::Gravel);
     }
 
     #[test]
-    fn high_ground_is_rock_then_snow() {
+    fn high_ground_has_thin_soil_and_none_where_its_steep() {
         let n = noises();
-        assert_eq!(n.surface(&ctx(Mountains, ROCK_LINE - 1)).top, T::Grass);
-        assert_eq!(n.surface(&ctx(Mountains, ROCK_LINE)), BARE_ROCK);
-        assert_eq!(n.surface(&ctx(Mountains, SNOW_LINE)), SNOW_CAP);
-        assert_eq!(n.surface(&ctx(Plains, ROCK_LINE)), BARE_ROCK);
+        let top = n.surface(&ctx(Mountains, 200));
+        assert_eq!((top.top, top.depth, top.subsoil_depth), (T::GRASS, 3, 2));
+        let cliff = SurfaceContext {
+            slope: 13.0,
+            ..ctx(Mountains, 200)
+        };
+        assert_eq!(n.surface(&cliff), BARE_ROCK);
+    }
+
+    #[test]
+    fn river_valleys_and_high_flats_turn_to_sand_where_its_dry() {
+        let n = noises();
+        assert_eq!(n.surface(&ctx(RiverValley, 70)).dry, T::Sand);
+        assert_eq!(n.surface(&ctx(MudFlats, 70)).dry, T::Sand);
+        assert_eq!(n.surface(&ctx(Plains, 70)).dry, T::Gravel);
+    }
+
+    #[test]
+    fn river_banks_go_from_grass_to_sand_to_gravel_as_they_steepen() {
+        let bank = |biome, height, slope| {
+            river_bed(&SurfaceContext {
+                slope,
+                ..ctx(biome, height)
+            })
+        };
+        assert_eq!(bank(Plains, 63, 1.0).top, T::GRASS);
+        assert_eq!(bank(Plains, 63, 1.0).under, T::Gravel);
+        assert_eq!(bank(Plains, 63, 3.0).top, Rock::Granite.sand());
+        assert_eq!(bank(Plains, 63, 6.0).top, T::Gravel);
+        assert_eq!(bank(Plains, 55, 3.0).top, T::Gravel, "under the water");
+        // A canyon's banks are never sandy.
+        assert_eq!(
+            bank(Canyons, 63, 3.0),
+            normal(
+                &SurfaceContext {
+                    slope: 3.0,
+                    ..ctx(Canyons, 63)
+                },
+                false
+            )
+        );
+    }
+
+    /// The layers TFC's own `NormalSurfaceBuilder` laid, compiled and run: every height from 20
+    /// to 219 and slope from 0 to 20 agreed. As (height, slope, rocky, layers).
+    #[test]
+    fn layers_match_tfcs() {
+        let soils = Soils {
+            top: T::GRASS,
+            mid: T::DIRT,
+            under: T::Gravel,
+            wet: T::Sand,
+            deep_wet: T::Snow,
+        };
+        for (height, slope, rocky, tfc) in [
+            (32, 2.5, false, "wet*6 deep_wet*5"),
+            (73, 15.0, true, ""),
+            (90, 0.0, false, "top*1 mid*4 under*4"),
+            (162, 7.5, true, "top*1"),
+            (50, 9.0, true, "wet*3 deep_wet*2"),
+            (93, 11.0, true, "under*1"),
+            (170, 4.5, false, "top*1 mid*1 under*1"),
+            (66, 6.5, true, "top*1 mid*1 under*2"),
+            (49, 19.0, true, "deep_wet*1"),
+            (35, 11.0, false, "wet*2 deep_wet*1"),
+            (100, 1.0, false, "top*1 mid*2 under*2"),
+            (34, 13.5, false, "wet*1"),
+            (27, 7.5, false, "wet*4 deep_wet*3"),
+            (27, 10.0, true, "wet*2 deep_wet*2"),
+        ] {
+            let c = SurfaceContext {
+                slope,
+                ..ctx(Plains, height)
+            };
+            let surface = lay(&c, rocky, &soils);
+            assert_eq!(describe(height, surface), tfc, "{height}, {slope}");
+        }
+    }
+
+    /// A column's blocks from the top down, as "top*1 mid*3 under*3".
+    fn describe(height: i32, surface: Surface) -> String {
+        let blocks: Vec<&str> = (height - 15..=height)
+            .rev()
+            .map(
+                |y| match crate::fill::block_at(y, height, surface, crate::fluid::Fluid::Fresh) {
+                    T::GRASS => "top",
+                    T::DIRT => "mid",
+                    T::Gravel => "under",
+                    T::Sand => "wet",
+                    T::Snow => "deep_wet",
+                    _ => "rock",
+                },
+            )
+            .collect();
+        blocks
+            .chunk_by(|a, b| a == b)
+            .filter(|run| run[0] != "rock")
+            .map(|run| format!("{}*{}", run[0], run.len()))
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     #[test]
     fn ice_and_glaciers() {
         let n = noises();
-        assert_eq!(n.surface(&ctx(IceSheet, 80)), ICE_SHEET);
-        assert_eq!(n.surface(&ctx(GlaciatedMountains, 100)), SNOW_CAP);
-        assert_eq!(n.surface(&ctx(IceSheetEdge, 70)).top, T::Grass);
+        assert_eq!(n.surface(&ctx(IceSheetEdge, 70)).top, T::GRASS);
     }
 
     #[test]
@@ -904,17 +1361,9 @@ mod tests {
             let s = n.surface(&ctx(biome, 80));
             assert_eq!(
                 (s.top, s.under, s.subsoil),
-                (T::Grass, T::Dirt, T::Gravel),
+                (T::GRASS, T::DIRT, T::Gravel),
                 "{biome:?}"
             );
-        }
-        assert_eq!(n.surface(&ctx(DuneSea, 80)), SAND);
-    }
-
-    #[test]
-    fn every_surface_has_at_least_one_block() {
-        for s in [BARE_ROCK, SAND, OCEAN_MUD, ICE_SHEET, SNOW_CAP] {
-            assert!(s.depth >= 1, "{s:?}");
         }
     }
 
@@ -973,7 +1422,9 @@ mod tests {
         let s = normal(&sloped(Plains, 64, 0.0), false);
         assert_eq!(
             s,
-            Surface::new(T::Grass, T::Dirt, 6).with_subsoil(T::Gravel, 5)
+            Surface::new(T::GRASS, T::DIRT, 6)
+                .with_subsoil(T::Gravel, 5)
+                .with_soil()
         );
         assert_eq!(s.total_depth(), 11);
     }
@@ -984,18 +1435,20 @@ mod tests {
         let at = |slope| normal(&sloped(Plains, 64, slope), false);
         assert_eq!(
             at(10.0),
-            Surface::new(T::Grass, T::Dirt, 2).with_subsoil(T::Gravel, 1),
+            Surface::new(T::GRASS, T::DIRT, 2)
+                .with_subsoil(T::Gravel, 1)
+                .with_soil(),
             "t = 1/3"
         );
         assert_eq!(
             at(12.0),
-            Surface::new(T::Grass, T::Dirt, 1),
+            Surface::new(T::GRASS, T::DIRT, 1).with_soil(),
             "first is 0: grass straight on rock"
         );
         assert_eq!(
             at(15.0),
-            Surface::new(T::Gravel, T::Gravel, 1),
-            "first is -1: one gravel block"
+            Surface::new(T::Gravel, T::Gravel, 1).with_soil(),
+            "first is -1: one block of the under state: one gravel block"
         );
     }
 
@@ -1004,11 +1457,11 @@ mod tests {
         assert_eq!(normal(&sloped(Mountains, 100, 15.0), true), BARE_ROCK);
         assert_eq!(
             normal(&sloped(Mountains, 100, 15.0), false),
-            Surface::new(T::Gravel, T::Gravel, 1)
+            Surface::new(T::Gravel, T::Gravel, 1).with_soil()
         );
         assert_eq!(
             normal(&sloped(Mountains, 100, 0.0), true).top,
-            T::Grass,
+            T::GRASS,
             "flat mountain tops keep grass"
         );
         assert!(is_rocky(Mountains) && is_rocky(Highlands) && !is_rocky(Plains));
@@ -1017,7 +1470,11 @@ mod tests {
     #[test]
     fn under_water_it_is_all_gravel() {
         let flat = normal(&sloped(Lake, 50, 0.0), false);
-        assert_eq!(flat, Surface::new(T::Gravel, T::Gravel, 11), "1 + 5 + 5");
+        assert_eq!(
+            (flat.top, flat.under, flat.subsoil),
+            (T::Gravel, T::Gravel, T::Gravel)
+        );
+        assert_eq!(flat.total_depth(), 11, "1 + 5 + 5");
         let steep = normal(&sloped(Lake, 50, 20.0), false);
         assert_eq!(steep, Surface::new(T::Gravel, T::Gravel, 1));
     }
@@ -1026,7 +1483,7 @@ mod tests {
     fn total_depth_counts_the_subsoil() {
         assert_eq!(BARE_ROCK.total_depth(), 1);
         assert_eq!(
-            Surface::new(T::Grass, T::Dirt, 3)
+            Surface::new(T::GRASS, T::DIRT, 3)
                 .with_subsoil(T::Gravel, 2)
                 .total_depth(),
             5
@@ -1041,20 +1498,66 @@ mod tests {
             temperature: 0.0,
             rainfall: 100.0,
             rain_variance: 0.0,
+            base_groundwater: 0.0,
         };
         let hot = ColumnClimate {
             temperature: 20.0,
             rainfall: 300.0,
             rain_variance: 0.0,
+            base_groundwater: 0.0,
         };
         let c = ChunkClimate {
             gx: 0,
             gz: 0,
             corners: [[cold, cold], [hot, hot]],
+            chunk: (0, 0),
+            base: [[BaseGroundwater::NONE; 3]; 3],
         };
         assert_eq!(c.at(0, 0), cold);
         let half = c.at(64, 30);
         assert!((half.temperature - 10.0).abs() < 1e-4 && (half.rainfall - 200.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn columns_read_their_own_chunks_base_groundwater() {
+        let mut c = ChunkClimate::uniform(ColumnClimate::MILD);
+        c.set_base_groundwater(0, 0, BaseGroundwater::new([[10.0; 2]; 2]));
+        c.set_base_groundwater(-1, 1, BaseGroundwater::new([[40.0; 2]; 2]));
+        assert_eq!(c.at(5, 5).base_groundwater, 10.0);
+        assert_eq!(c.at(-3, 20).base_groundwater, 40.0);
+        // A neighbour left unset has none, and so does anything past the neighbours.
+        assert_eq!(c.at(20, 5).base_groundwater, 0.0);
+        assert_eq!(c.at(-20, 20).base_groundwater, 0.0);
+        // The rest of the climate doesn't care which chunk.
+        assert_eq!(c.at(-3, 20).rainfall, ColumnClimate::MILD.rainfall);
+    }
+
+    #[test]
+    fn groundwater_adds_rivers_to_rain_and_the_average_is_capped() {
+        let c = ColumnClimate {
+            rainfall: 400.0,
+            base_groundwater: 150.0,
+            ..ColumnClimate::MILD
+        };
+        assert_eq!(c.groundwater(), 550.0);
+        assert_eq!(c.average_groundwater(), MAX_GROUNDWATER);
+        assert_eq!(
+            ColumnClimate::MILD.groundwater(),
+            ColumnClimate::MILD.rainfall
+        );
+    }
+
+    #[test]
+    fn a_big_river_turns_flats_to_soil() {
+        let wet = SurfaceContext {
+            climate: ColumnClimate {
+                base_groundwater: 30.0,
+                ..ColumnClimate::MILD
+            },
+            ..ctx(MudFlats, 63)
+        };
+        assert_eq!(flats(MudFlats, &ctx(MudFlats, 63)).top, T::DryMud);
+        assert_eq!(flats(MudFlats, &wet), normal(&wet, false).with_dry_sand());
     }
 
     #[test]

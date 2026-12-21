@@ -6,7 +6,7 @@
 //! few `Arc`s to start it and swapping a few in when it's done.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     sync::{
         Arc,
         mpsc::{Receiver, Sender, channel},
@@ -14,9 +14,10 @@ use std::{
 };
 
 use crate::{
+    meshing::SectionMask,
     world::chunk::{CHUNK_X, CHUNK_Y, CHUNK_Z, Chunk, ChunkPos},
-    world::light::{ChunkLight, LightGrid, LightRegion, chunks_affected_by, relight_region},
-    world::split_world_pos,
+    world::light::{ChunkLight, LightRegion, relight_region, sections_affected_by},
+    world::visibility::SECTION_HEIGHT,
 };
 
 /// One chunk as a relight sees it: its blocks and its light, shared with the world.
@@ -47,8 +48,9 @@ pub struct LightResult {
     /// Fresh light for every chunk whose light changed. Chunks the relight didn't
     /// change are left out, so the world keeps what it has for them.
     pub lights: Vec<(ChunkPos, ChunkLight)>,
-    /// Every chunk whose mesh reads a changed cell, whether or not it's still loaded.
-    pub affected: Vec<ChunkPos>,
+    /// Every section whose mesh reads a changed cell, by chunk, whether or not it's still
+    /// loaded.
+    pub affected: Vec<(ChunkPos, SectionMask)>,
 }
 
 /// Where the neighbour at offset (`dx`, `dz`) from a job's centre sits in
@@ -76,25 +78,9 @@ fn chunk_origin(pos: ChunkPos) -> [i32; 3] {
 /// * `neighbours`: The 3x3 chunks around it, as in [`LightJob::neighbours`].
 pub fn build_region(center: ChunkPos, neighbours: &[Option<ChunkSnapshot>; 9]) -> LightRegion {
     let mut region = LightRegion::new(chunk_origin([center[0] - 1, center[1], center[2] - 1]));
-    for dz in -1..=1 {
-        for dx in -1..=1 {
-            let Some(snapshot) = &neighbours[neighbour_index(dx, dz)] else {
-                continue;
-            };
-            let base = chunk_origin([center[0] + dx, center[1], center[2] + dz]);
-            for z in 0..CHUNK_Z {
-                for y in 0..CHUNK_Y {
-                    for x in 0..CHUNK_X {
-                        let world = [base[0] + x as i32, base[1] + y as i32, base[2] + z as i32];
-                        let block = snapshot.blocks.get(x, y, z);
-                        let opaque = block.is_none_or(|b| b.is_opaque());
-                        // set_cell resets sky to 0, so sky is set after it.
-                        region.set_cell(world, opaque, snapshot.light.get(x, y, z).unwrap());
-                        region.set_sky_light(world, snapshot.light.get_sky(x, y, z).unwrap());
-                        region.set_dims_sky(world, block.is_some_and(|b| b.dims_sky()));
-                    }
-                }
-            }
+    for (place, snapshot) in neighbours.iter().enumerate() {
+        if let Some(snapshot) = snapshot {
+            region.copy_in([place % 3, place / 3], &snapshot.blocks, &snapshot.light);
         }
     }
     region
@@ -106,25 +92,14 @@ pub fn build_region(center: ChunkPos, neighbours: &[Option<ChunkSnapshot>; 9]) -
 /// * `chunk`: Its blocks.
 pub fn emitters_in(pos: ChunkPos, chunk: &Chunk) -> Vec<([i32; 3], u8)> {
     let origin = chunk_origin(pos);
-    let mut emitters = Vec::new();
-    for z in 0..CHUNK_Z {
-        for y in 0..CHUNK_Y {
-            for x in 0..CHUNK_X {
-                let level = chunk.get(x, y, z).map_or(0, |b| b.emission());
-                if level > 0 {
-                    emitters.push((
-                        [
-                            origin[0] + x as i32,
-                            origin[1] + y as i32,
-                            origin[2] + z as i32,
-                        ],
-                        level,
-                    ));
-                }
-            }
-        }
-    }
-    emitters
+    chunk
+        .blocks()
+        .filter(|(_, block)| block.emission() > 0)
+        .map(|(local, block)| {
+            let world = std::array::from_fn(|i| origin[i] + local[i] as i32);
+            (world, block.emission())
+        })
+        .collect()
 }
 
 /// Copies the region's light out into a fresh [`ChunkLight`] for each loaded chunk
@@ -140,39 +115,54 @@ pub fn split_region(
     neighbours: &[Option<ChunkSnapshot>; 9],
     changed: &[[i32; 3]],
 ) -> Vec<(ChunkPos, ChunkLight)> {
-    let touched: HashSet<ChunkPos> = changed.iter().map(|&p| split_world_pos(p).0).collect();
-
-    let mut lights = Vec::new();
-    for dz in -1..=1 {
-        for dx in -1..=1 {
-            let pos = [center[0] + dx, center[1], center[2] + dz];
-            if neighbours[neighbour_index(dx, dz)].is_none() || !touched.contains(&pos) {
-                continue;
-            }
-            let base = chunk_origin(pos);
-            let mut light = ChunkLight::new();
-            for z in 0..CHUNK_Z {
-                for y in 0..CHUNK_Y {
-                    for x in 0..CHUNK_X {
-                        let world = [base[0] + x as i32, base[1] + y as i32, base[2] + z as i32];
-                        light.set(x, y, z, region.block_light(world));
-                        light.set_sky(x, y, z, region.sky_light(world));
-                    }
-                }
-            }
-            lights.push((pos, light));
-        }
+    // Which of the nine chunks have one, by place, as in `neighbours`.
+    let corner = chunk_origin([center[0] - 1, center[1], center[2] - 1]);
+    let mut touched = [false; 9];
+    for p in changed {
+        let place = |axis: usize, size: usize| (p[axis] - corner[axis]) as usize / size;
+        touched[place(0, CHUNK_X) + 3 * place(2, CHUNK_Z)] = true;
     }
-    lights
+    (0..9)
+        .filter(|&place| touched[place] && neighbours[place].is_some())
+        .map(|place| {
+            let (dx, dz) = (place % 3, place / 3);
+            let pos = [
+                center[0] + dx as i32 - 1,
+                center[1],
+                center[2] + dz as i32 - 1,
+            ];
+            (pos, region.copy_out([dx, dz]))
+        })
+        .collect()
 }
 
-/// Every chunk whose mesh reads one of the changed cells, each listed once.
+/// Every section whose mesh reads one of the changed cells, each chunk listed once.
 ///
-/// * `changed`: The positions whose light changed.
-pub fn affected_chunks(changed: &[[i32; 3]]) -> Vec<ChunkPos> {
-    let mut affected: HashSet<ChunkPos> = HashSet::new();
+/// * `changed`: The positions that changed, or whose light did.
+pub fn affected_sections(changed: &[[i32; 3]]) -> Vec<(ChunkPos, SectionMask)> {
+    // A relight changes tens of thousands of cells, but which sections read a cell only depends
+    // on its section and on which of that section's sides it's against. So one cell stands for
+    // all those like it, and only a few dozen are looked into.
+    let stand_in = |p: [i32; 3]| {
+        p.map(|c| match c.rem_euclid(16) {
+            0 | 15 => c,
+            _ => c.div_euclid(16) * 16 + 1,
+        })
+    };
+    const { assert!(CHUNK_X == 16 && SECTION_HEIGHT == 16 && CHUNK_Z == 16) };
+    let mut seen = HashSet::new();
+    let mut last = None;
+    let mut affected: HashMap<ChunkPos, SectionMask> = HashMap::new();
     for &p in changed {
-        affected.extend(chunks_affected_by(p));
+        let cell = stand_in(p);
+        // Neighbours in the list are usually alike: cheaper to see than to look up.
+        if last == Some(cell) || !seen.insert(cell) {
+            continue;
+        }
+        last = Some(cell);
+        for (chunk, sections) in sections_affected_by(cell) {
+            *affected.entry(chunk).or_default() |= sections;
+        }
     }
     affected.into_iter().collect()
 }
@@ -192,7 +182,7 @@ pub fn run_light_job(job: LightJob) -> LightResult {
     LightResult {
         pos,
         lights: split_region(&region, pos, &neighbours, &changed),
-        affected: affected_chunks(&changed),
+        affected: affected_sections(&changed),
     }
 }
 
@@ -305,5 +295,85 @@ impl LightScheduler {
 impl Default for LightScheduler {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::world::{generate_chunk, store::ChunkStore};
+    use crate::world::{light::LightGrid, split_world_pos};
+    use worldgen::fill::ChunkGenerator;
+
+    #[test]
+    fn a_region_copies_its_chunks_in_and_out_cell_for_cell() {
+        // Sea (with waterlogged ore) and land, and a corner that isn't loaded.
+        let generator = ChunkGenerator::new(42);
+        let center = [-6, 0, -5];
+        let mut store = ChunkStore::new();
+        for (dx, dz) in [(0, 0), (1, 0), (0, 1), (-1, -1)] {
+            let pos = [center[0] + dx, 0, center[2] + dz];
+            store.insert_chunk(pos, generate_chunk(&generator, pos));
+            store.relight_after_insert(pos);
+        }
+        let job = store.light_job(center).unwrap();
+        let region = build_region(center, &job.neighbours);
+        let held = store.chunk(center).unwrap().waterlogged().count();
+        assert!(held > 0);
+        for x in center[0] * 16 - 17..center[0] * 16 + 33 {
+            for z in center[2] * 16 - 17..center[2] * 16 + 33 {
+                for y in (0..384).step_by(3).chain(120..128) {
+                    let p = [x, y, z];
+                    let cell = |grid: &dyn Fn([i32; 3]) -> (bool, bool, u8, u8)| grid(p);
+                    let ours = cell(&|p| {
+                        (
+                            region.is_opaque(p),
+                            region.dims_sky(p),
+                            region.block_light(p),
+                            region.sky_light(p),
+                        )
+                    });
+                    let theirs = cell(&|p| {
+                        (
+                            store.is_opaque(p),
+                            store.dims_sky(p),
+                            store.block_light(p),
+                            store.sky_light(p),
+                        )
+                    });
+                    assert_eq!(ours, theirs, "{p:?}");
+                }
+            }
+        }
+        // Out again: only the chunks that are there and have a change in them.
+        let inside = chunk_origin(center);
+        let gone = [inside[0] + 16, 5, inside[2] - 1];
+        let lights = split_region(&region, center, &job.neighbours, &[inside, gone]);
+        assert_eq!(lights.len(), 1);
+        let (pos, light) = &lights[0];
+        assert_eq!(*pos, center);
+        for (local, _) in store.chunk(center).unwrap().blocks() {
+            let [x, y, z] = local;
+            let p = std::array::from_fn(|i| inside[i] + local[i] as i32);
+            assert_eq!(light.get(x, y, z), Some(store.block_light(p)));
+            assert_eq!(light.get_sky(x, y, z), Some(store.sky_light(p)));
+        }
+    }
+
+    #[test]
+    fn many_changes_affect_what_each_does_by_itself() {
+        // Every cell of a chunk's column of sections near an edge, and some far off.
+        let cells: Vec<[i32; 3]> = (-17..17)
+            .flat_map(|x| (0..384).map(move |y| [x, y, (x * 7 + y) % 40 - 20]))
+            .collect();
+        let mut one_by_one: HashMap<ChunkPos, SectionMask> = HashMap::new();
+        for &p in &cells {
+            assert_eq!(split_world_pos(p).0[1], 0);
+            for (chunk, sections) in sections_affected_by(p) {
+                *one_by_one.entry(chunk).or_default() |= sections;
+            }
+        }
+        let together: HashMap<_, _> = affected_sections(&cells).into_iter().collect();
+        assert_eq!(together, one_by_one);
     }
 }

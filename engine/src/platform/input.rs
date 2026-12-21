@@ -16,6 +16,10 @@ pub enum Key {
     LShift,
     Escape,
     T,
+    /// Skips the calendar a month on.
+    Y,
+    /// Toggles the debug screen.
+    F3,
     Num1,
     Num2,
     Num3,

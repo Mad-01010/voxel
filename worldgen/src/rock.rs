@@ -6,10 +6,14 @@
 //!
 //! From TFC's rock settings (`data/tfc/tfc/worldgen/rock_settings`) and `constants.py`.
 
-use crate::{fill::TerrainBlock, ore::Ore};
+use crate::{
+    fill::TerrainBlock,
+    ore::{Deposit, Ore},
+};
+use serde::{Deserialize, Serialize};
 
 /// One of TFC's rock types.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Rock {
     Andesite,
     Basalt,
@@ -121,6 +125,18 @@ impl Rock {
         }
     }
 
+    /// The igneous rocks, in rock order: the ones that come as magma too
+    /// ([`RockForm::Magma`]).
+    pub const IGNEOUS: [Rock; 7] = [
+        Rock::Andesite,
+        Rock::Basalt,
+        Rock::Dacite,
+        Rock::Diorite,
+        Rock::Gabbro,
+        Rock::Granite,
+        Rock::Rhyolite,
+    ];
+
     /// The sand this rock weathers into: beaches, deserts and river beds over it.
     pub fn sand(self) -> TerrainBlock {
         use Rock::*;
@@ -163,14 +179,27 @@ impl Rock {
     }
 }
 
-/// The forms a rock comes in as a block. More to come: cobble, hardened rock, loose
-/// stones on the ground.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// The forms a rock comes in as a block. More to come: bricks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum RockForm {
     /// Solid rock, as it is in the ground.
     Raw,
+    /// Solid rock that won't cave in (TFC's `rock/hardened`): what's over caves, holds up
+    /// loose ground, and makes their columns ([`crate::erosion`]). Drawn as the raw rock, as
+    /// TFC draws it, but veins don't grow in it.
+    Hardened,
     /// Broken-up rock: river beds, lake floors, cold beaches.
     Gravel,
+    /// Rough stones packed into a block (TFC's `rock/cobble`): part of some boulders.
+    Cobble,
+    /// Cobble grown over with moss (TFC's `rock/mossy_cobble`): mossy boulders.
+    MossyCobble,
+    /// Rock still half molten, glowing in its cracks (TFC's `rock/magma`): the beds of
+    /// volcanoes' rivulets. Only the igneous rocks ([`Rock::IGNEOUS`]) have one.
+    Magma,
+    /// The rock's gravel with specks of metal in it (TFC's `deposit/<ore>/<rock>`): drawn
+    /// as the gravel with the specks over it.
+    Deposit(Deposit),
     /// Rock with an ore in it: drawn as the raw rock with the ore over it.
     Ore(Ore),
     /// One block of a stalactite or stalagmite: a square post of the raw rock, thick at
@@ -184,7 +213,7 @@ pub enum RockForm {
 }
 
 /// How many stones a loose rock block has (TFC's `count`, 1 to 3).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Pebbles {
     One,
     Two,
@@ -198,7 +227,7 @@ impl Pebbles {
 
 /// Which part of a rock spike a block is, and so how thick it's drawn (TFC's
 /// `RockSpikeBlock.Part`): 12, 8 and 4 sixteenths of a block across.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SpikePart {
     Base,
     Middle,
@@ -221,14 +250,22 @@ impl SpikePart {
 
 impl RockForm {
     /// The forms that have a texture of their own, one per rock (`rock/<form>/<rock>.png`).
-    /// Ores are drawn as the raw rock's texture with an overlay, so they're not here.
-    pub const TEXTURED: [RockForm; 2] = [RockForm::Raw, RockForm::Gravel];
+    /// Ores are drawn as the raw rock's texture with an overlay, so they're not here, nor
+    /// is magma, which only the igneous rocks have.
+    pub const TEXTURED: [RockForm; 4] = [
+        RockForm::Raw,
+        RockForm::Gravel,
+        RockForm::Cobble,
+        RockForm::MossyCobble,
+    ];
 
-    /// Every form: raw, gravel, every ore, every spike part, then every count of loose
-    /// stones, plain and then mossy.
+    /// Every form: raw, gravel, cobble, mossy cobble, hardened, magma, every deposit, every ore, every
+    /// spike part, then every count of loose stones, plain and then mossy.
     pub fn all() -> impl Iterator<Item = RockForm> {
         Self::TEXTURED
             .into_iter()
+            .chain([RockForm::Hardened, RockForm::Magma])
+            .chain(Deposit::ALL.into_iter().map(RockForm::Deposit))
             .chain(Ore::all().map(RockForm::Ore))
             .chain(SpikePart::ALL.into_iter().map(RockForm::Spike))
             .chain(Pebbles::ALL.into_iter().map(RockForm::Loose))
@@ -290,6 +327,10 @@ mod tests {
         assert_eq!(count(Metamorphic), 6);
         assert_eq!(count(Sedimentary), 8);
         assert_eq!(Rock::Granite.category(), IgneousIntrusive);
+        let igneous = Rock::ALL
+            .into_iter()
+            .filter(|r| matches!(r.category(), IgneousExtrusive | IgneousIntrusive));
+        assert!(igneous.eq(Rock::IGNEOUS), "in rock order");
         assert_eq!(Rock::Limestone.category(), Sedimentary);
     }
 
@@ -321,17 +362,17 @@ mod tests {
         let all: Vec<RockForm> = RockForm::all().collect();
         assert_eq!(
             all.len(),
-            2 + Ore::COUNT + 3 + 3 + 3,
-            "raw, gravel, ores, spike parts, loose and mossy counts"
+            4 + 2 + Deposit::ALL.len() + Ore::COUNT + 3 + 3 + 3,
+            "raw, gravel, cobbles, hardened, magma, deposits, ores, spike parts, loose and mossy counts"
         );
         let unique: std::collections::HashSet<RockForm> = all.iter().copied().collect();
         assert_eq!(unique.len(), all.len());
-        assert_eq!(all[..2], RockForm::TEXTURED);
+        assert_eq!(all[..4], RockForm::TEXTURED);
     }
 
     #[test]
     fn a_rock_form_is_still_two_bytes() {
-        // Raw and Gravel fit in values the ore's bytes never use.
+        // Raw, Hardened, Gravel, the cobbles and magma fit in values the ore's bytes never use.
         assert_eq!(std::mem::size_of::<RockForm>(), 2);
     }
 }

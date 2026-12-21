@@ -1,10 +1,11 @@
 //! Time of day: a looping clock and the sky values derived from it.
 //!
-//! Pure maths, no wgpu and no game state. The game owns a [`TimeOfDay`], asks it for
-//! the daylight and sky colour each frame, and hands the numbers to the renderer.
+//! Pure maths, no wgpu and no game state. The game reads a [`TimeOfDay`] off its
+//! calendar ([`crate::world::calendar`]), asks it for the daylight and sky colour each
+//! frame, and hands the numbers to the renderer.
 
-/// Fixed ticks in one full day. At 60 ticks a second this is a 20-minute day.
-pub const TICKS_PER_DAY: u32 = 72_000;
+/// Ticks in one full day: the calendar's ([`crate::world::calendar::TICKS_IN_DAY`]).
+pub const TICKS_PER_DAY: u32 = crate::world::calendar::TICKS_IN_DAY as u32;
 
 /// Sky colour at full day.
 const DAY_SKY: [f32; 3] = [0.187821, 0.386429, 1.0];
@@ -39,15 +40,18 @@ pub struct TimeOfDay {
 
 impl TimeOfDay {
     /// Noon: the sun is at its highest and the sky is fully lit.
+    #[cfg(test)]
     pub const NOON: Self = Self {
         ticks: TICKS_PER_DAY / 2,
     };
 
-    /// Moves the clock forward, wrapping past midnight.
+    /// The time a number of ticks after midnight.
     ///
-    /// * `ticks`: How many ticks to advance. May be larger than a whole day.
-    pub fn advance(&mut self, ticks: u32) {
-        self.ticks = (self.ticks + ticks % TICKS_PER_DAY) % TICKS_PER_DAY;
+    /// * `ticks`: Ticks since midnight; a whole day or more wraps round.
+    pub fn from_ticks(ticks: u32) -> Self {
+        Self {
+            ticks: ticks % TICKS_PER_DAY,
+        }
     }
 
     /// How far through the day this is, from 0.0 (midnight) up to but not including 1.0.
@@ -112,31 +116,13 @@ mod tests {
         (a - b).abs() <= tol
     }
 
-    /// Advancing past the end of the day wraps to the start, however far it goes.
+    /// A time a day or more past midnight wraps round.
     #[test]
-    fn advance_wraps_past_midnight() {
-        let mut t = at(0);
-        t.advance(1);
-        assert_eq!(t.ticks, 1);
-
-        let mut t = at(5);
-        t.advance(TICKS_PER_DAY);
-        assert_eq!(t.ticks, 5, "a whole day later is the same time");
-
-        let mut t = at(TICKS_PER_DAY - 1);
-        t.advance(1);
-        assert_eq!(
-            t.ticks, 0,
-            "one tick before midnight, plus one, is midnight"
-        );
-
-        // Huge steps must not overflow, and must match the reduced step.
-        let mut huge = at(100);
-        huge.advance(u32::MAX);
-        let mut reduced = at(100);
-        reduced.advance(u32::MAX % TICKS_PER_DAY);
-        assert_eq!(huge, reduced);
-        assert!(huge.ticks < TICKS_PER_DAY);
+    fn from_ticks_wraps_past_midnight() {
+        assert_eq!(TimeOfDay::from_ticks(1).ticks, 1);
+        assert_eq!(TimeOfDay::from_ticks(TICKS_PER_DAY + 5), at(5));
+        assert_eq!(TimeOfDay::from_ticks(TICKS_PER_DAY), at(0));
+        assert!(TimeOfDay::from_ticks(u32::MAX).ticks < TICKS_PER_DAY);
     }
 
     /// Noon is the brightest moment and midnight the darkest.
@@ -210,8 +196,8 @@ mod tests {
     #[test]
     fn daylight_is_smooth() {
         // Steepest case: the smoothstep's slope (1.5 / band width) times the sun's
-        // slope per tick (TAU / TICKS_PER_DAY) is about 4e-4, so 1e-3 leaves margin.
-        const MAX_STEP: f32 = 1e-3;
+        // slope per tick (TAU / TICKS_PER_DAY) is about 1.1e-3, so 2e-3 leaves margin.
+        const MAX_STEP: f32 = 2e-3;
 
         for ticks in 0..TICKS_PER_DAY - 1 {
             let (a, b) = (at(ticks).daylight(), at(ticks + 1).daylight());
