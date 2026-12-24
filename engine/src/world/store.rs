@@ -15,7 +15,7 @@ use crate::{
     blocks::BlockId,
     meshing::mesh_input::MeshInput,
     meshing::{ALL_SECTIONS, SectionMask, sections_in},
-    world::chunk::{CHUNK_X, CHUNK_Y, CHUNK_Z, Chunk, ChunkChanges, ChunkPos},
+    world::chunk::{Buried, CHUNK_X, CHUNK_Y, CHUNK_Z, Chunk, ChunkChanges, ChunkPos},
     world::flow::{Cell, Cells},
     world::light::{Channel, ChunkLight, LightGrid, MAX_LIGHT, brighten_cell, relight_cell},
     world::light_scheduler::{
@@ -575,6 +575,28 @@ impl ChunkStore {
         true
     }
 
+    /// What the weather has covered over at a position, if anything (see [`Buried`]).
+    ///
+    /// * `world_pos`: The cell, in world coordinates.
+    pub fn buried(&self, world_pos: [i32; 3]) -> Option<Buried> {
+        let (chunk_pos, [x, y, z]) = split_world_pos(world_pos);
+        self.chunks.get(&chunk_pos)?.buried(x, y, z)
+    }
+
+    /// Keeps something under the snow or ice at a position (see [`Chunk::bury`]). Nothing
+    /// is drawn differently for it. Does nothing if the chunk isn't loaded.
+    ///
+    /// * `world_pos`: The cell, in world coordinates.
+    /// * `buried`: What's under it.
+    pub fn bury(&mut self, world_pos: [i32; 3], buried: Buried) {
+        let (chunk_pos, [x, y, z]) = split_world_pos(world_pos);
+        if let Some(chunk) = self.chunks.get_mut(&chunk_pos) {
+            Arc::make_mut(chunk).bury(x, y, z, Some(buried));
+            let cells = self.changed.entry(chunk_pos).or_default();
+            cells.insert(Chunk::index(x, y, z) as u32);
+        }
+    }
+
     /// [`ChunkStore::set_block`], taking the other half of a tall plant with the half that was
     /// there: one can't stand without the other (TFC's `TFCTallGrassBlock.updateShape`). The
     /// water the other half's cell held stays.
@@ -883,6 +905,31 @@ impl ChunkStore {
             }
         }
         Some(input)
+    }
+
+    /// A mesh input with one block alone in it: the block at a position, the water it holds
+    /// and its column's climate, placed as its chunk's mesh would place it.
+    ///
+    /// * `world_pos`: The position, in world blocks.
+    ///
+    /// Returns the input and the block's cell in it, or `None` if it isn't loaded.
+    pub fn lone_input(&self, world_pos: [i32; 3]) -> Option<(MeshInput, (isize, isize, isize))> {
+        let (chunk_pos, [x, y, z]) = split_world_pos(world_pos);
+        let chunk = self.chunks.get(&chunk_pos)?;
+        let block = chunk.get(x, y, z)?;
+        let mut input = MeshInput::for_sections(1 << (y / SECTION_HEIGHT));
+        input.set_origin([
+            chunk_pos[0] * CHUNK_X as i32,
+            chunk_pos[1] * CHUNK_Y as i32,
+            chunk_pos[2] * CHUNK_Z as i32,
+        ]);
+        let cell = (x as isize, y as isize, z as isize);
+        input.set(cell.0, cell.1, cell.2, block, 0);
+        if block.liquid().is_none() {
+            input.set_held_fluid(cell.0, cell.1, cell.2, chunk.fluid(x, y, z));
+        }
+        input.set_climate(cell.0, cell.2, chunk.climate(x, z));
+        Some((input, cell))
     }
 
     // ---- lighting ----

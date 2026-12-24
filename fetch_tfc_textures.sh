@@ -32,6 +32,7 @@ TFC_CORALS="src/main/resources/assets/minecraft/textures/block"
 TFC_ITEMS="src/main/resources/assets/tfc/textures/item"
 TFC_COLOUR_MAPS="src/main/resources/assets/tfc/textures/colormap"
 TFC_ENVIRONMENT="src/main/resources/assets/tfc/textures/environment"
+TFC_PARTICLES="src/main/resources/assets/tfc/textures/particle"
 TFC_STRUCTURES="src/main/resources/data/tfc/structure"
 # The tree configs, and the tags listing each forest's entries (forest_trees,
 # dead_forest_trees, mangrove_forest_trees): only needed to rerun worldgen's
@@ -73,6 +74,8 @@ TFC_FEATURE_SOURCES=(
   "src/main/resources/data/tfc/worldgen/placed_feature"
   "src/main/resources/data/tfc/tags/worldgen/placed_feature"
   "src/main/resources/data/tfc/worldgen/biome"
+  # What blocks drop (engine/assets/drops.json).
+  "src/main/resources/data/tfc/loot_table/blocks"
   "src/main/resources/assets/tfc/blockstates/ore"
 )
 
@@ -134,7 +137,7 @@ else
   git clone --depth 1 --filter=blob:none --sparse "$REPO_URL" "$REFS_DIR"
 fi
 # Every run, so a clone made before a folder was added here picks it up.
-git -C "$REFS_DIR" sparse-checkout set "$TFC_BLOCKS" "$TFC_CORALS" "$TFC_COLOUR_MAPS" "$TFC_ENVIRONMENT" "$TFC_STRUCTURES" "$TFC_TREE_CONFIGS" \
+git -C "$REFS_DIR" sparse-checkout set "$TFC_BLOCKS" "$TFC_CORALS" "$TFC_COLOUR_MAPS" "$TFC_ENVIRONMENT" "$TFC_PARTICLES" "$TFC_STRUCTURES" "$TFC_TREE_CONFIGS" \
   "$TFC_TREE_TAGS" "${TFC_PLANT_SOURCES[@]}" "$TFC_ITEMS/ore" "$TFC_ITEMS/groundcover" "${TFC_FEATURE_SOURCES[@]}"
 
 SRC="$REFS_DIR/$TFC_BLOCKS"
@@ -182,6 +185,8 @@ for c in "${COLOURS[@]}"; do
 done
 copy "hardened_clay.png" "dry_mud.png"
 copy "halite.png" "salted_earth.png"
+# The edge of snow down the sides of grass under it.
+copy "grass_snowy_side.png" "grass_snowy_side.png"
 # Peat; peat grass draws the grass over it.
 copy "peat.png" "peat.png"
 # The frozen sea.
@@ -395,6 +400,24 @@ for t in rain_{0..3} snow_{0..3}; do
     copied=$((copied + 1))
   else
     echo "  MISSING: weather/$t.png" >&2
+    missing=$((missing + 1))
+  fi
+done
+
+# ---- particles ----
+
+# Leaves, snowflakes, steam, foam, sparks, wind, butterflies and moths. (bubble.png, drop.png
+# and smoke_*.png beside them are ours: engine/gen/particle_gen.py.)
+echo "Copying particle textures into $ENGINE_TEXTURES/particle"
+mkdir -p "$ENGINE_TEXTURES/particle"
+for from in "$REFS_DIR/$TFC_PARTICLES"/{falling_leaf_{0..11},leaf{1..3},snowflake{1..4},steam,foam,foam2,foam_clear,spark,wind}.png \
+    "$REFS_DIR/$TFC_PARTICLES"/{butterfly,moth}/*.png; do
+  if [[ -f "$from" ]]; then
+    cp "$from" "$ENGINE_TEXTURES/particle/"
+    echo "  particle/$(basename "$from")"
+    copied=$((copied + 1))
+  else
+    echo "  MISSING: particle/$(basename "$from")" >&2
     missing=$((missing + 1))
   fi
 done

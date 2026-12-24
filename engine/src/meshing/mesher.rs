@@ -1,11 +1,13 @@
 //! Turns voxel data into mesh data. Depends on chunk and mesh, never the reverse.
 
-use worldgen::{fill::MIN_Y, flow::Flow, fluid::Fluid, trees::forest::temperature_at};
+use worldgen::{
+    fill::MIN_Y, flow::Flow, fluid::Fluid, surface::ColumnClimate, trees::forest::temperature_at,
+};
 
 use crate::{
-    blocks::appearance::Part,
+    blocks::appearance::{self, Part, SNOWY_GRASS, part_look},
     blocks::liquid::{FULL, Liquid, LiquidState},
-    blocks::models::Cuboid,
+    blocks::models::{Cuboid, SNOW_LAYERS},
     blocks::plants::{self, Stage},
     blocks::{BlockId, Model, RenderLayer},
     meshing::ao::{ao_offsets, should_flip, vertex_ao},
@@ -14,6 +16,7 @@ use crate::{
     render::vertex::Vertex,
     world::chunk::{CHUNK_X, CHUNK_Y, CHUNK_Z},
     world::light::smooth_level,
+    world::snapshot::ShapeQuad,
     world::visibility::{SECTION_HEIGHT, SECTIONS},
 };
 
@@ -98,7 +101,7 @@ fn depth(state: LiquidState) -> f32 {
 /// surface meets its neighbours' and the whole runs downhill in slopes, not steps. As in
 /// Minecraft, a nearly full cell counts ten times, so still water stays level up to its edge; a
 /// cell with liquid above it makes the corner full; and an open cell pulls it down. Where nothing
-/// flows, the surface is flat ([`WATER_SURFACE`]): that's a departure, Minecraft's still water
+/// flows or goes on up, the surface is flat ([`WATER_SURFACE`]): that's a departure, Minecraft's still water
 /// dips towards open air.
 ///
 /// Still lava is drawn a whole block high, so a corner it touches is full.
@@ -113,10 +116,12 @@ fn surface(input: &MeshInput, x: isize, y: isize, z: isize) -> Option<[[f32; 2];
     }
     let corner = |dx: isize, dz: isize| {
         let cells = [(0, 0), (dx, 0), (0, dz), (dx, dz)].map(|(dx, dz)| (x + dx, z + dz));
-        if !cells
-            .iter()
-            .any(|&(x, z)| same(x, y, z).is_some_and(|l| !l.is_still()))
-        {
+        // Flat where all that's here is still and none of it goes on up. A cell with liquid
+        // above is drawn full, still or not, so its neighbours must rise to meet it.
+        let uneven = |&(x, z): &(isize, isize)| {
+            same(x, y, z).is_some_and(|l| !l.is_still() || same(x, y + 1, z).is_some())
+        };
+        if !cells.iter().any(uneven) {
             return WATER_SURFACE;
         }
         let (mut sum, mut weights) = (0.0, 0.0);
@@ -189,7 +194,7 @@ fn current(input: &MeshInput, x: isize, y: isize, z: isize) -> Flow {
 /// - The top layer of water stops short of the top of its cell, so a face beside or
 ///   above it would leave a gap over the waterline. Those faces are drawn. A face
 ///   *under* surface water (`PosY`) is still hidden, since the water covers it
-///   completely.
+///   completely. The surface itself is drawn even under a solid block.
 /// - Leaves are cutout, so they hide nothing, and a canopy would mesh every face
 ///   between every two leaves: most of its faces, all but invisible. A leaf face is
 ///   hidden by the leaf in front of it if there's another leaf (or something opaque)
@@ -225,9 +230,9 @@ fn face_hidden(
             // Lava against lava draws nothing, but still lava shows over the edge of lower lava.
             return level.is_some() || there == BlockId::Lava || face == Face::PosY;
         }
-        // Flowing liquid mostly doesn't reach the top of its cell: its surface shows under a
-        // ceiling.
-        if level.is_some() && face == Face::PosY && surface(input, x, y, z).is_some() {
+        // Liquid with none above mostly doesn't reach the top of its cell, so its surface
+        // shows under a ceiling: from in the water you'd see through the gap otherwise.
+        if face == Face::PosY && surface(input, x, y, z).is_some() {
             return input.fluid(nx, ny, nz).is_some();
         }
     }
@@ -382,6 +387,26 @@ fn box_face_hidden(
     };
     let [dx, dy, dz] = face.normal_offset();
     on_edge && input.block(x + dx, y + dy, z + dz).is_opaque()
+}
+
+/// Whether a face is the side of snow layers with at least as much snow beside it, which
+/// covers it. Saves four faces a block over a snowfield.
+///
+/// * `input`: The chunk and its border.
+/// * `block`: The block being drawn.
+/// * `face`: The face.
+/// * `x`, `y`, `z`: The block's cell.
+fn beside_as_deep(
+    input: &MeshInput,
+    block: BlockId,
+    face: Face,
+    (x, y, z): (isize, isize, isize),
+) -> bool {
+    let BlockId::SnowLayers(layers) = block else {
+        return false;
+    };
+    let [dx, dy, dz] = face.normal_offset();
+    dy == 0 && matches!(input.block(x + dx, y, z + dz), BlockId::SnowLayers(n) if n >= layers)
 }
 
 /// One face of a box: which face, its four corners (inside a unit block), and their
@@ -617,7 +642,9 @@ fn push_boxes(
         let cuboid = cuboid.turned(turns);
         let (from, to) = (cuboid.from.map(|v| v / 16.0), cuboid.to.map(|v| v / 16.0));
         for (i, (face, corners, uvs)) in box_faces(&cuboid).into_iter().enumerate() {
-            if cuboid.angle == 0.0 && box_face_hidden(input, face, from, to, (x, y, z)) {
+            if cuboid.angle == 0.0 && box_face_hidden(input, face, from, to, (x, y, z))
+                || beside_as_deep(input, block, face, (x, y, z))
+            {
                 continue;
             }
             // A model's own texture rectangles, if it has them; faces it leaves out
@@ -824,57 +851,252 @@ fn build_mesh(
                     );
                 }
 
-                let block = input.block(xi, yi, zi);
-                let mesh = match block.render_layer() {
-                    None => continue, // air
-                    Some(RenderLayer::Translucent) => &mut out.translucent,
-                    Some(RenderLayer::Solid | RenderLayer::Cutout) => &mut out.opaque,
-                };
-                match block.model() {
-                    Model::Cube => {
-                        push_cube(mesh, input, block.into(), (xi, yi, zi), &mut make_vertex)
-                    }
-                    Model::Cross => push_cross(mesh, input, block, (xi, yi, zi), &mut make_vertex),
-                    Model::Boxes(boxes) => {
-                        push_boxes(mesh, input, block, boxes, (xi, yi, zi), &mut make_vertex)
-                    }
-                    Model::Plant(look) => {
-                        push_plant(mesh, input, block, look, (xi, yi, zi), &mut make_vertex)
-                    }
-                    Model::Parts(parts) => {
-                        push_parts(mesh, input, block, parts, (xi, yi, zi), &mut make_vertex)
-                    }
-                    Model::Crop(looks) => {
-                        let look = &looks[plants::crop_ripe(input.time_of_year()) as usize];
-                        push_plant(mesh, input, block, look, (xi, yi, zi), &mut make_vertex)
-                    }
-                    Model::Seasonal { looks, year } => {
-                        let life = plants::lifecycle_at(year, input.time_of_year());
-                        let look = &looks[life as usize];
-                        push_plant(mesh, input, block, look, (xi, yi, zi), &mut make_vertex)
-                    }
-                    Model::SeasonalCube { looks, year } => {
-                        let life = plants::lifecycle_at(year, input.time_of_year());
-                        let part = Part {
-                            block,
-                            look: Some(&looks[life as usize]),
-                            texture: 0,
-                            tinted: false,
-                        };
-                        push_cube(mesh, input, part, (xi, yi, zi), &mut make_vertex)
-                    }
-                    Model::Branch { looks, joins } => {
-                        let [core, sides @ ..] = looks;
-                        let parts =
-                            std::iter::once(core).chain(joins.iter().map(|d| &sides[d as usize]));
-                        push_looks(mesh, input, block, parts, (xi, yi, zi), &mut make_vertex)
-                    }
-                }
+                push_block(&mut out, input, (xi, yi, zi), &mut make_vertex);
             }
         }
     }
 
     out
+}
+
+/// The faces one cell's block is drawn with, in world space: every face, as if it stood
+/// alone. For the outline and the cracks, so they follow whatever the mesher draws.
+///
+/// * `input`: A copy with the block in it and air round it, its origin, climate and time of
+///   year set as for its chunk's mesh.
+/// * `cell`: The cell, in the copy's coordinates.
+///
+/// Returns the faces; none for air.
+pub fn block_shape(input: &MeshInput, cell: (isize, isize, isize)) -> Vec<ShapeQuad> {
+    let origin = input.world_pos(0, 0, 0).map(|v| v as f32);
+    // The mesher asks for a quad's four vertices one after another: keep what it says of
+    // them, and throw away the mesh.
+    let mut corners = Vec::new();
+    let mut looks = Vec::new();
+    push_block(
+        &mut ChunkMesh::default(),
+        input,
+        cell,
+        &mut |position: [f32; 3], face, uv, part, _| {
+            let position = std::array::from_fn(|i| origin[i] + position[i]);
+            corners.push((position, uv));
+            let look = part_look(part, face).expect("the mesher never asks for faces of air");
+            let decal = look.overlay.filter(|_| look.decal);
+            looks.push((look.base.layer(), decal.map(|t| t.layer())));
+            Vertex::default()
+        },
+    );
+    corners
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(looks.as_chunks::<4>().0)
+        .map(|(quad, look)| ShapeQuad {
+            corners: std::array::from_fn(|i| quad[i].0),
+            uvs: std::array::from_fn(|i| quad[i].1),
+            layer: look[0].0,
+            decal: look[0].1,
+        })
+        .collect()
+}
+
+/// The cell a lone block is meshed in by [`block_faces`]: off the bottom of the copy, so
+/// there's air under it.
+const LONE: (isize, isize, isize) = (0, 1, 0);
+
+/// One corner of a lone block's face.
+#[derive(Clone, Copy)]
+pub struct LoneCorner {
+    /// Where, from the block's cell's corner.
+    pub position: [f32; 3],
+    /// Which face it's on.
+    pub face: Face,
+    /// Its texture coordinates.
+    pub uv: [f32; 2],
+    /// What it's part of, for [`part_look`].
+    pub part: Part,
+}
+
+/// Every face of a block that's nowhere in particular, for drawing it as an item: four
+/// corners a face.
+///
+/// * `block`: The block.
+///
+/// Returns none for air.
+pub fn block_faces(block: BlockId) -> Vec<LoneCorner> {
+    let faces = faces_alone(block);
+    // Half of some tall plants has no model: as an item it's drawn as its other half.
+    match block.other_half([0; 3]) {
+        Some((_, other)) if faces.is_empty() => faces_alone(other),
+        _ => faces,
+    }
+}
+
+/// The faces the mesher draws for a block by itself (see [`block_faces`]).
+fn faces_alone(block: BlockId) -> Vec<LoneCorner> {
+    let mut input = MeshInput::for_sections(1);
+    let (x, y, z) = LONE;
+    input.set(x, y, z, block, 0);
+    let mut out = Vec::new();
+    push_block(
+        &mut ChunkMesh::default(),
+        &input,
+        LONE,
+        &mut |position: [f32; 3], face, uv, part, _| {
+            out.push(LoneCorner {
+                position: [position[0], position[1] - y as f32, position[2]],
+                face,
+                uv,
+                part,
+            });
+            Vertex::default()
+        },
+    );
+    out
+}
+
+/// Whether a block is drawn as nothing but upright planes set corner to corner, as most
+/// plants are: its icon is then one of them seen straight on.
+///
+/// * `block`: The block.
+pub fn is_flat(block: BlockId) -> bool {
+    let faces = block_faces(block);
+    !faces.is_empty()
+        && faces.as_chunks::<4>().0.iter().all(|quad| {
+            // A level or square-on face has all four corners alike along some axis.
+            (0..3).all(|axis| {
+                quad.iter()
+                    .any(|c| (c.position[axis] - quad[0].position[axis]).abs() > 0.01)
+            })
+        })
+}
+
+/// How big a dropped item is along its longest side, in blocks.
+pub const ITEM_SIZE: f32 = 0.3;
+
+/// How long a box of corners is along its longest side, and its middle.
+fn span(corners: &[LoneCorner]) -> (f32, [f32; 3]) {
+    let bound = |axis: usize, pick: fn(f32, f32) -> f32, from: f32| {
+        corners.iter().map(|c| c.position[axis]).fold(from, pick)
+    };
+    let low: [f32; 3] = std::array::from_fn(|i| bound(i, f32::min, f32::MAX));
+    let high: [f32; 3] = std::array::from_fn(|i| bound(i, f32::max, f32::MIN));
+    let longest = (0..3).map(|i| high[i] - low[i]).fold(0.0, f32::max);
+    (longest, std::array::from_fn(|i| (low[i] + high[i]) / 2.0))
+}
+
+/// How much [`item_mesh`] shrinks a block with this longest side.
+fn item_scale(longest: f32) -> f32 {
+    // Small things (pebbles) are shrunk less, so they can still be seen.
+    (ITEM_SIZE / longest.max(0.01)).min(0.6)
+}
+
+/// How long [`item_mesh`]'s model is along its longest side: [`ITEM_SIZE`], or less for a
+/// block that was small to begin with.
+///
+/// * `block`: The block.
+pub fn item_extent(block: BlockId) -> f32 {
+    let (longest, _) = span(&block_faces(block));
+    longest * item_scale(longest)
+}
+
+/// A block as a dropped item is drawn: shrunk, its middle at the middle of the cell, as
+/// triangles (six vertices a face). The climate and light are left for the item's shader
+/// to put in.
+///
+/// * `block`: The block.
+pub fn item_mesh(block: BlockId) -> Vec<Vertex> {
+    let corners = block_faces(block);
+    let (longest, middle) = span(&corners);
+    let scale = item_scale(longest);
+    let light = CornerLight {
+        ao: 3,
+        block: 0.0,
+        sky: 0.0,
+    };
+    corners
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|quad| [0, 1, 2, 2, 3, 0].map(|i| quad[i]))
+        .map(|corner| {
+            let position = std::array::from_fn(|i| 0.5 + (corner.position[i] - middle[i]) * scale);
+            appearance::make_vertex(
+                position,
+                corner.face,
+                corner.uv,
+                corner.part,
+                light,
+                ColumnClimate::MILD,
+            )
+        })
+        .collect()
+}
+
+/// Adds one cell's block to a chunk's mesh, by its model (see [`build_chunk_mesh`]). The
+/// water a waterlogged cell holds isn't part of it.
+///
+/// * `out`: The mesh to add to.
+/// * `input`: The chunk and its border.
+/// * `xi`, `yi`, `zi`: The cell.
+/// * `make_vertex`: Builds a vertex, as for [`build_chunk_mesh`].
+pub fn push_block(
+    out: &mut ChunkMesh,
+    input: &MeshInput,
+    (xi, yi, zi): (isize, isize, isize),
+    make_vertex: &mut impl FnMut([f32; 3], Face, [f32; 2], Part, CornerLight) -> Vertex,
+) {
+    let block = input.block(xi, yi, zi);
+    let mesh = match block.render_layer() {
+        None => return, // air
+        Some(RenderLayer::Translucent) => &mut out.translucent,
+        Some(RenderLayer::Solid | RenderLayer::Cutout) => &mut out.opaque,
+    };
+    match block.model() {
+        Model::Cube => {
+            let mut part = Part::from(block);
+            if block.is_grass() && input.block(xi, yi + 1, zi).is_snow() {
+                part.texture = SNOWY_GRASS;
+            }
+            push_cube(mesh, input, part, (xi, yi, zi), make_vertex)
+        }
+        Model::Cross => push_cross(mesh, input, block, (xi, yi, zi), make_vertex),
+        Model::Boxes(boxes) => push_boxes(mesh, input, block, boxes, (xi, yi, zi), make_vertex),
+        Model::Plant(look) => {
+            push_plant(mesh, input, block, look, (xi, yi, zi), make_vertex);
+            // A snowed krummholz stands in a layer of snow.
+            if matches!(block, BlockId::SnowyKrummholz(..)) {
+                let snow = BlockId::SnowLayers(1);
+                let boxes = &SNOW_LAYERS[0];
+                push_boxes(mesh, input, snow, boxes, (xi, yi, zi), make_vertex)
+            }
+        }
+        Model::Parts(parts) => push_parts(mesh, input, block, parts, (xi, yi, zi), make_vertex),
+        Model::Crop(looks) => {
+            let look = &looks[plants::crop_ripe(input.time_of_year()) as usize];
+            push_plant(mesh, input, block, look, (xi, yi, zi), make_vertex)
+        }
+        Model::Seasonal { looks, year } => {
+            let life = plants::lifecycle_at(year, input.time_of_year());
+            let look = &looks[life as usize];
+            push_plant(mesh, input, block, look, (xi, yi, zi), make_vertex)
+        }
+        Model::SeasonalCube { looks, year } => {
+            let life = plants::lifecycle_at(year, input.time_of_year());
+            let part = Part {
+                block,
+                look: Some(&looks[life as usize]),
+                texture: 0,
+                tinted: false,
+            };
+            push_cube(mesh, input, part, (xi, yi, zi), make_vertex)
+        }
+        Model::Branch { looks, joins } => {
+            let [core, sides @ ..] = looks;
+            let parts = std::iter::once(core).chain(joins.iter().map(|d| &sides[d as usize]));
+            push_looks(mesh, input, block, parts, (xi, yi, zi), make_vertex)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1371,6 +1593,38 @@ mod water_tests {
     }
 
     #[test]
+    fn still_water_rises_to_meet_water_pouring_into_it() {
+        // Three cells of a pond, with water falling into the middle one. The middle one is
+        // full, so the two beside it must come all the way up where they meet it: they're all
+        // still water, and it hides its own sides from them.
+        let (water, _) = mesh(|i| {
+            for x in 3..=5 {
+                i.set(x, 99, 4, BlockId::Stone, 0);
+                i.set(x, 100, 4, BlockId::Water(Fluid::Fresh), 0);
+            }
+            i.set(
+                4,
+                101,
+                4,
+                BlockId::FlowingWater(Fluid::Fresh, crate::blocks::liquid::FALLING),
+                0,
+            );
+        });
+        let heights = |x: f32| {
+            water
+                .iter()
+                .map(|v| v.position())
+                .filter(move |p| p[0] == x && p[1] > 100.0 && p[1] <= 101.0)
+                .map(|p| p[1])
+        };
+        for edge in [4.0, 5.0] {
+            assert!(heights(edge).all(|y| y == 101.0), "a slot at x = {edge}");
+        }
+        // Away from the falling water they're as they were.
+        assert!(heights(3.0).any(|y| y == 100.0 + WATER_SURFACE));
+    }
+
+    #[test]
     fn the_ground_under_a_waterlogged_plant_still_shows() {
         let (water, rest) = mesh(|i| {
             i.set(4, 99, 4, BlockId::Stone, 0);
@@ -1677,5 +1931,136 @@ mod flow_tests {
         let block = input.block(8, 100, 5);
         assert!(!face_hidden(&input, block, Face::PosY, 8, 100, 5));
         assert!(face_hidden(&input, block, Face::PosX, 8, 100, 5));
+    }
+    #[test]
+    fn grass_under_snow_shows_the_snow_down_its_sides() {
+        let overlays = |above: BlockId| {
+            let mut input = MeshInput::new();
+            input.set(4, 100, 4, BlockId::GRASS, 0);
+            input.set(4, 101, 4, above, 0);
+            let mut layers = Vec::new();
+            build_chunk_mesh(&input, |position, face, uv, part, light| {
+                if part.block == BlockId::GRASS && face == Face::PosX {
+                    layers.push(part.texture);
+                }
+                crate::blocks::appearance::make_vertex(
+                    position,
+                    face,
+                    uv,
+                    part,
+                    light,
+                    worldgen::surface::ColumnClimate::MILD,
+                )
+            });
+            layers
+        };
+        assert!(overlays(BlockId::Air).iter().all(|&t| t == 0));
+        assert!(
+            overlays(BlockId::SnowLayers(1))
+                .iter()
+                .all(|&t| t == SNOWY_GRASS)
+        );
+    }
+
+    #[test]
+    fn neighbouring_snow_of_a_depth_hides_the_faces_between() {
+        let quads = |second: u8| {
+            let mut input = MeshInput::new();
+            input.set(4, 100, 4, BlockId::SnowLayers(2), 0);
+            input.set(5, 100, 4, BlockId::SnowLayers(second), 0);
+            let mesh = build_chunk_mesh(&input, |position, face, uv, part, light| {
+                crate::blocks::appearance::make_vertex(
+                    position,
+                    face,
+                    uv,
+                    part,
+                    light,
+                    worldgen::surface::ColumnClimate::MILD,
+                )
+            });
+            mesh.opaque.vertices.len() / 4
+        };
+        // Six faces each, less the two touching; the shallower one can't hide the deeper's.
+        assert_eq!(quads(2), 10);
+        assert_eq!(quads(3), 11);
+    }
+}
+
+#[cfg(test)]
+mod shape_tests {
+    use super::*;
+    use worldgen::ore::Metal;
+
+    /// A block alone in a copy, at the cell (3, 40, 5) of the chunk at (16, 0, -32).
+    fn shape_of(block: BlockId) -> Vec<ShapeQuad> {
+        let mut input = MeshInput::new();
+        input.set_origin([16, 0, -32]);
+        input.set(3, 40, 5, block, 0);
+        block_shape(&input, (3, 40, 5))
+    }
+
+    /// The least and greatest the corners reach along each axis.
+    fn extent(shape: &[ShapeQuad]) -> [[f32; 2]; 3] {
+        std::array::from_fn(|axis| {
+            let all = || shape.iter().flat_map(|q| q.corners).map(|c| c[axis]);
+            [
+                all().fold(f32::MAX, f32::min),
+                all().fold(f32::MIN, f32::max),
+            ]
+        })
+    }
+
+    #[test]
+    fn a_cubes_shape_is_its_cell_in_the_world() {
+        let shape = shape_of(BlockId::Stone);
+        assert_eq!(shape.len(), 6);
+        assert_eq!(extent(&shape), [[19.0, 20.0], [40.0, 41.0], [-27.0, -26.0]]);
+    }
+
+    #[test]
+    fn a_small_blocks_shape_is_small() {
+        let shape = shape_of(BlockId::SmallOre(Metal::ALL[0]));
+        let [_, [bottom, top], _] = extent(&shape);
+        assert_eq!(bottom, 40.0);
+        assert!(top < 40.5, "{top}");
+    }
+
+    #[test]
+    fn an_item_is_a_small_block_in_the_middle_of_its_cell() {
+        let mesh = item_mesh(BlockId::Stone);
+        assert_eq!(mesh.len(), 36);
+        for vertex in mesh {
+            for v in vertex.position() {
+                assert!((v - 0.5).abs() <= ITEM_SIZE / 2.0 + 0.001, "{v}");
+            }
+        }
+    }
+
+    #[test]
+    fn plants_are_flat_and_blocks_are_not() {
+        assert!(is_flat(BlockId::Plant(worldgen::plants::Plant::ALL[0])));
+        assert!(!is_flat(BlockId::Stone));
+        assert!(!is_flat(BlockId::SmallOre(Metal::ALL[0])));
+    }
+
+    #[test]
+    fn every_block_but_air_has_something_to_draw_as_an_item() {
+        for block in BlockId::all().filter(|&b| b != BlockId::Air) {
+            // Plants that cling or branch have states that are never placed and draw
+            // nothing (clinging to no face, say): only the fully joined one is checked.
+            let odd_state = matches!(
+                block,
+                BlockId::Creeping(_, d) | BlockId::Vines(d) | BlockId::GiantKelp(d) | BlockId::Saguaro(d)
+                    if d != worldgen::direction::Directions::all().last().unwrap_or(d)
+            );
+            if block.liquid().is_none() && !odd_state {
+                assert!(!item_mesh(block).is_empty(), "{block:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn air_has_no_shape() {
+        assert!(shape_of(BlockId::Air).is_empty());
     }
 }

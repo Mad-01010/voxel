@@ -102,6 +102,8 @@ pub enum TextureId {
     VentTop,
     /// Our own obsidian.png (engine/gen/obsidian_gen.py).
     Obsidian,
+    /// The snow down the sides of grass lying under it (TFC's `grass_snowy_side`).
+    GrassSnowySide,
     /// A rock as it is in the ground (TFC's rock/raw/<rock>.png).
     RawRock(Rock),
     /// A rock's gravel (TFC's rock/gravel/<rock>.png).
@@ -179,7 +181,7 @@ pub const WATER_FRAMES: u8 = 32;
 pub const LAVA_FRAMES: u8 = 32;
 
 /// How many simple (named) textures there are.
-const SIMPLE_COUNT: u32 = 45;
+const SIMPLE_COUNT: u32 = 46;
 /// How many rocks there are, for the rock textures' layer numbers.
 const ROCKS: u32 = Rock::ALL.len() as u32;
 
@@ -284,6 +286,7 @@ impl TextureId {
         TextureId::VentSide,
         TextureId::VentTop,
         TextureId::Obsidian,
+        TextureId::GrassSnowySide,
     ];
 
     /// The texture's layer in the texture array.
@@ -346,6 +349,7 @@ impl TextureId {
             VentSide => 42,
             VentTop => 43,
             Obsidian => 44,
+            GrassSnowySide => 45,
             RawRock(rock) => SIMPLE_COUNT + rock.index() as u32,
             RockGravel(rock) => SIMPLE_COUNT + ROCKS + rock.index() as u32,
             Ore(ore) => SIMPLE_COUNT + 2 * ROCKS + ore.index() as u32,

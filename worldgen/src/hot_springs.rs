@@ -17,6 +17,9 @@
 //! the chunk's edge aren't known, where the bowl doesn't stop at them but skips them
 //! ([`Condition::Filled`]).
 //!
+//! No spring shows on the bed of a lake: once everything is in, a pool cell with fresh water
+//! over it becomes fresh water (`features::drown_pools`), where TFC leaves the two overlapping.
+//!
 //! Must not depend on the engine.
 
 use crate::{

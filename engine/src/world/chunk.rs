@@ -3,6 +3,7 @@
 //! what a block *is* lives in `crate::blocks`, and nothing in here should import from
 //! meshing or rendering.
 
+use serde::{Deserialize, Serialize};
 use worldgen::{fluid::Fluid, surface::ColumnClimate};
 
 use crate::blocks::BlockId;
@@ -25,6 +26,8 @@ pub struct ChunkChanges {
     /// The cells that have been changed: what's there now, and the water held there as well as
     /// the block. In index order.
     pub cells: Vec<(u32, BlockId, Option<Fluid>)>,
+    /// What's buried in the changed cells the weather has covered, in index order.
+    pub buried: Vec<(u32, Buried)>,
     /// The cells whose water or lava had somewhere to go. They take the place of worldgen's own
     /// ([`Chunk::waking_fluids`]), which have had their turn.
     pub waking: Vec<u32>,
@@ -35,6 +38,19 @@ impl ChunkChanges {
     pub fn is_empty(&self) -> bool {
         self.cells.is_empty() && self.waking.is_empty()
     }
+}
+
+/// What the weather has covered over: kept beside a [`BlockId::SnowLayers`] or
+/// [`BlockId::FrozenWater`], to come back when it thaws (TFC's `PileBlockEntity`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Buried {
+    /// What was in the cell.
+    pub block: BlockId,
+    /// The water it held, if it was waterlogged.
+    pub fluid: Option<Fluid>,
+    /// What was in the cell above and went under with it: the top of a tall plant, or a
+    /// plant floating on the water.
+    pub above: Option<BlockId>,
 }
 
 /// A fixed-size block of the world: `CHUNK_X` x `CHUNK_Y` x `CHUNK_Z` cells, plus the
@@ -57,6 +73,9 @@ pub struct Chunk {
     /// index with each index at most once. Only blocks that
     /// [`BlockId::can_hold_fluid`] are ever in it.
     waterlogged: Vec<(u32, Fluid)>,
+    /// What's under the weather's snow and ice, as (index, what), sorted by index with each
+    /// index at most once. Only cells whose block [`BlockId::is_weather_cover`] are in it.
+    buried: Vec<(u32, Buried)>,
     /// One climate per column, x fastest. It colours grass and leaves.
     climates: Vec<ColumnClimate>,
     /// Whether a plant that changes with the seasons ([`BlockId::seasonal`]) has ever
@@ -82,6 +101,7 @@ impl Chunk {
         Self {
             blocks: vec![block; CHUNK_X * CHUNK_Y * CHUNK_Z],
             waterlogged: Vec::new(),
+            buried: Vec::new(),
             climates: vec![ColumnClimate::MILD; CHUNK_X * CHUNK_Z],
             seasonal: block.seasonal(),
             waking: Vec::new(),
@@ -101,6 +121,7 @@ impl Chunk {
         Self {
             blocks,
             waterlogged: Vec::new(),
+            buried: Vec::new(),
             climates: vec![ColumnClimate::MILD; CHUNK_X * CHUNK_Z],
             seasonal: kinds.iter().any(|block| block.seasonal()),
             waking: Vec::new(),
@@ -185,6 +206,17 @@ impl Chunk {
     /// bug, not a normal case.
     pub fn set(&mut self, x: usize, y: usize, z: usize, block: BlockId) {
         let i = Self::checked_index(x, y, z, "set");
+        // Snow getting deeper or shallower keeps what's under it; anything else loses it.
+        let keeps = matches!(
+            (self.blocks[i], block),
+            (BlockId::SnowLayers(_), BlockId::SnowLayers(_))
+        );
+        if !keeps
+            && !self.buried.is_empty()
+            && let Ok(at) = self.find_buried(i)
+        {
+            self.buried.remove(at);
+        }
         self.blocks[i] = block;
         self.remove_waterlogged(i);
         self.seasonal |= block.seasonal();
@@ -202,6 +234,10 @@ impl Chunk {
                 self.set_fluid(x, y, z, held);
             }
         }
+        for &(index, buried) in &changes.buried {
+            let [x, y, z] = Self::position(index as usize);
+            self.bury(x, y, z, Some(buried));
+        }
         self.waking.clone_from(&changes.waking);
     }
 
@@ -215,10 +251,65 @@ impl Chunk {
             let held = self.find_waterlogged(i).ok();
             (index, self.blocks[i], held.map(|at| self.waterlogged[at].1))
         });
+        let cells: Vec<_> = cells.collect();
+        let buried = cells.iter().filter_map(|&(index, ..)| {
+            let at = self.find_buried(index as usize).ok()?;
+            Some(self.buried[at])
+        });
         ChunkChanges {
-            cells: cells.collect(),
+            buried: buried.collect(),
+            cells,
             waking,
         }
+    }
+
+    /// What the weather has covered over in a cell, if anything.
+    ///
+    /// * `x`, `y`, `z`: The local position.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the position is outside the chunk.
+    pub fn buried(&self, x: usize, y: usize, z: usize) -> Option<Buried> {
+        let i = Self::checked_index(x, y, z, "buried");
+        self.find_buried(i).ok().map(|at| self.buried[at].1)
+    }
+
+    /// Keeps what the weather covered in a cell, or forgets it. Ignored unless the cell
+    /// holds snow layers or ice of the weather's ([`BlockId::is_weather_cover`]): set the
+    /// cover first.
+    ///
+    /// * `x`, `y`, `z`: The local position.
+    /// * `buried`: What's under it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the position is outside the chunk.
+    pub fn bury(&mut self, x: usize, y: usize, z: usize, buried: Option<Buried>) {
+        let i = Self::checked_index(x, y, z, "bury");
+        if !self.blocks[i].is_weather_cover() {
+            return;
+        }
+        match (self.find_buried(i), buried) {
+            (Ok(at), Some(buried)) => self.buried[at].1 = buried,
+            (Ok(at), None) => {
+                self.buried.remove(at);
+            }
+            (Err(at), Some(buried)) => {
+                self.buried.insert(at, (i as u32, buried));
+                // It may change with the seasons once it's out again.
+                self.seasonal |= buried.block.seasonal();
+            }
+            (Err(_), None) => {}
+        }
+    }
+
+    /// Where a cell is in `buried`, as [`Chunk::find_waterlogged`].
+    ///
+    /// * `i`: The cell's index in `blocks`.
+    fn find_buried(&self, i: usize) -> Result<usize, usize> {
+        self.buried
+            .binary_search_by_key(&(i as u32), |&(index, _)| index)
     }
 
     /// Asks for a cell's water or lava to start flowing when the chunk is put in the world.
@@ -685,5 +776,31 @@ mod tests {
         let c = Chunk::new();
         assert!(catch_unwind(|| c.fluid(CHUNK_X, 0, 0)).is_err());
         assert!(catch_unwind(|| c.dims_sky(0, CHUNK_Y, 0)).is_err());
+    }
+    #[test]
+    fn what_snow_buries_stays_while_it_deepens_and_goes_with_it() {
+        let mut c = Chunk::new();
+        let buried = Buried {
+            block: BlockId::TallGrass,
+            fluid: None,
+            above: None,
+        };
+        c.bury(1, 2, 3, Some(buried));
+        assert_eq!(c.buried(1, 2, 3), None, "nothing to bury it under");
+        c.set(1, 2, 3, BlockId::SnowLayers(1));
+        c.bury(1, 2, 3, Some(buried));
+        c.set(1, 2, 3, BlockId::SnowLayers(4));
+        assert_eq!(c.buried(1, 2, 3), Some(buried));
+
+        let index = Chunk::index(1, 2, 3) as u32;
+        let changes = c.changes([index].into_iter(), Vec::new());
+        assert_eq!(changes.buried, [(index, buried)]);
+        let mut again = Chunk::new();
+        again.restore(&changes);
+        assert_eq!(again.get(1, 2, 3), Some(BlockId::SnowLayers(4)));
+        assert_eq!(again.buried(1, 2, 3), Some(buried));
+
+        c.set(1, 2, 3, BlockId::Air);
+        assert_eq!(c.buried(1, 2, 3), None);
     }
 }

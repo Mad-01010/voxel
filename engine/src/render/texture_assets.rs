@@ -440,6 +440,10 @@ fn texture_bytes(id: TextureId) -> &'static [u8] {
             env!("CARGO_MANIFEST_DIR"),
             "/assets/textures/duff_top.png"
         )),
+        TextureId::GrassSnowySide => include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/textures/grass_snowy_side.png"
+        )),
         TextureId::DuffSide => include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/assets/textures/duff_side.png"
@@ -558,6 +562,40 @@ fn tile_of(id: TextureId) -> [u8; 2] {
         // A flowing frame is 32x32: two tiles down per frame, the first of them.
         TextureId::WaterFlow(frame) => [0, 2 * frame],
         _ => [0, 0],
+    }
+}
+
+impl TextureData {
+    /// For each layer, the rectangle round the pixels that show (an alpha of a half or
+    /// more, as the shader draws): `[u_min, v_min, u_max, v_max]`, 0 to 1. Empty (its
+    /// minimum past its maximum) if none do.
+    pub fn opaque_bounds(&self) -> Vec<[f32; 4]> {
+        let size = self.size as usize;
+        self.bytes
+            .chunks_exact(layer_chain_bytes())
+            .map(|chain| {
+                let mut bounds = [1.0f32, 1.0, 0.0, 0.0];
+                // The largest mip level comes first.
+                for (i, pixel) in chain[..size * size * 4]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .enumerate()
+                {
+                    if pixel[3] >= 128 {
+                        let (u, v) = (i % size, i / size);
+                        let texel = |t: usize| t as f32 / size as f32;
+                        bounds = [
+                            bounds[0].min(texel(u)),
+                            bounds[1].min(texel(v)),
+                            bounds[2].max(texel(u + 1)),
+                            bounds[3].max(texel(v + 1)),
+                        ];
+                    }
+                }
+                bounds
+            })
+            .collect()
     }
 }
 
@@ -820,7 +858,8 @@ mod tests {
             | TextureId::SeaIce
             | TextureId::VentSide
             | TextureId::VentTop
-            | TextureId::Obsidian => {}
+            | TextureId::Obsidian
+            | TextureId::GrassSnowySide => {}
             TextureId::Dirt(_) | TextureId::CoarseDirt(_) | TextureId::Clay(_) => {}
             TextureId::Mud(_) => {}
             TextureId::RootedDirt(_)
@@ -837,7 +876,7 @@ mod tests {
         };
         assert_eq!(
             TextureId::SIMPLE.len(),
-            TextureId::Obsidian.layer() as usize + 1
+            TextureId::GrassSnowySide.layer() as usize + 1
         );
         for (i, id) in TextureId::SIMPLE.iter().enumerate() {
             assert_eq!(id.layer() as usize, i, "{id:?}");

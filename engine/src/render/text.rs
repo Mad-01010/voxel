@@ -1,5 +1,5 @@
-//! Draws lines of text in the top-left corner of the screen, for the F3 debug screen,
-//! using glyphon (which lays text out with cosmic-text and draws the glyphs from a
+//! Draws lines of text in the top-left corner of the screen, for the F3 debug screen, and
+//! one more line wherever it's asked for (the tooltip's name), using glyphon (which lays text out with cosmic-text and draws the glyphs from a
 //! texture atlas it fills as new ones are needed).
 //!
 //! Takes plain strings and knows nothing about what they say: it must not depend on
@@ -44,6 +44,17 @@ fn font_database() -> fontdb::Database {
     db
 }
 
+/// A line of text somewhere of its own.
+#[derive(Clone, Copy, Debug)]
+pub struct Label<'a> {
+    /// What it says.
+    pub text: &'a str,
+    /// Its top left, in physical pixels.
+    pub at: [f32; 2],
+    /// Its text size, in physical pixels.
+    pub size: f32,
+}
+
 /// The glyphon state for drawing the debug text, and the text it last laid out.
 pub struct TextRenderer {
     /// The fonts, and cosmic-text's caches for shaping text with them.
@@ -60,6 +71,9 @@ pub struct TextRenderer {
     buffer: Buffer,
     /// The text `buffer` holds, so it's only laid out again when it changes.
     text: String,
+    /// The label's line, and what it holds.
+    label: Buffer,
+    label_text: String,
 }
 
 impl TextRenderer {
@@ -96,7 +110,11 @@ impl TextRenderer {
         let mut buffer = Buffer::new(&mut font_system, Metrics::new(FONT_SIZE, LINE_HEIGHT));
         // No width or height: lines never wrap and nothing is cut off.
         buffer.set_size(None, None);
+        let mut label = Buffer::new(&mut font_system, Metrics::new(FONT_SIZE, LINE_HEIGHT));
+        label.set_size(None, None);
         Self {
+            label,
+            label_text: String::new(),
             font_system,
             swash_cache: SwashCache::new(),
             viewport,
@@ -117,6 +135,7 @@ impl TextRenderer {
     /// * `screen`: The window size in physical pixels, as (width, height).
     /// * `scale`: Physical pixels per logical pixel (the window's scale factor).
     /// * `lines`: The text, one string per line, top to bottom.
+    /// * `label`: A line to draw elsewhere, if any.
     pub fn prepare(
         &mut self,
         device: &wgpu::Device,
@@ -124,6 +143,7 @@ impl TextRenderer {
         screen: (u32, u32),
         scale: f32,
         lines: &[String],
+        label: Option<Label<'_>>,
     ) {
         self.viewport.update(
             queue,
@@ -146,6 +166,19 @@ impl TextRenderer {
             self.text = text;
         }
 
+        if let Some(label) = label
+            && label.text != self.label_text
+        {
+            self.label.set_text(
+                label.text,
+                &Attrs::new().family(Family::Name(FONT_FAMILY)),
+                Shaping::Basic,
+                None,
+            );
+            self.label.shape_until_scroll(&mut self.font_system, false);
+            self.label_text = label.text.to_owned();
+        }
+
         // The shadow first, so the text is drawn over it.
         let area = |offset: f32, colour: Color| TextArea {
             buffer: &self.buffer,
@@ -156,11 +189,26 @@ impl TextRenderer {
             default_color: colour,
             custom_glyphs: &[],
         };
-        let areas = if lines.is_empty() {
+        let mut areas = if lines.is_empty() {
             Vec::new()
         } else {
             vec![area(SHADOW_OFFSET, SHADOW_COLOUR), area(0.0, TEXT_COLOUR)]
         };
+        if let Some(label) = label {
+            // The buffer is laid out at the debug text's size and scaled to the label's.
+            let scale = label.size / FONT_SIZE;
+            let area = |offset: f32, colour: Color| TextArea {
+                buffer: &self.label,
+                left: label.at[0] + offset * scale,
+                top: label.at[1] + offset * scale,
+                scale,
+                bounds: TextBounds::default(),
+                default_color: colour,
+                custom_glyphs: &[],
+            };
+            areas.push(area(SHADOW_OFFSET, SHADOW_COLOUR));
+            areas.push(area(0.0, TEXT_COLOUR));
+        }
 
         if let Err(e) = self.renderer.prepare(
             device,

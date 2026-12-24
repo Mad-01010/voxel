@@ -1,23 +1,31 @@
 pub mod breaking;
 pub mod camera;
 pub mod debug;
+pub mod items;
+pub mod particles;
 pub mod save;
 pub mod weather;
 
 use std::path::PathBuf;
 
 use cgmath::Point3;
-use worldgen::{
-    ore::{Grade, Metal, Ore},
-    rock::{Rock, RockForm},
-};
+
+use worldgen::fluid::Fluid;
 
 use crate::{
     blocks::BlockId,
+    blocks::display::display_name,
     blocks::hardness::Tool,
     game::breaking::{Aim, Breaking, Outcome},
     game::camera::Camera,
     game::debug::{DebugInfo, Target},
+    game::items::{
+        GameMode, HOTBAR_SLOTS, Hotbar, ItemStack,
+        dropped::{BREAK_DELAY, DroppedItem, DroppedItems, THROW_DELAY},
+        drops::DropTable,
+        needed_tool,
+    },
+    game::particles::{Conditions, Particles},
     game::save::SavedGame,
     game::weather::{LocalWeather, cloud_over, dim},
     platform::WindowInfo,
@@ -29,9 +37,11 @@ use crate::{
     world::chunk::{CHUNK_X, CHUNK_Z},
     world::flow::TICKS_PER_SECOND,
     world::raycast::RayHit,
-    world::snapshot::{FogSnapshot, FrameSnapshot, GpuStats, HudSnapshot, MeshUpdate},
+    world::snapshot::{
+        FogSnapshot, FrameSnapshot, GpuStats, HudSnapshot, ItemSprite, MeshUpdate, Tooltip,
+    },
     world::visibility::{SECTION_HEIGHT, SectionPos},
-    world::{LOAD_RADIUS, World},
+    world::{LOAD_RADIUS, Submersion, World},
 };
 
 /// Camera movement speed, in blocks per second.
@@ -52,11 +62,40 @@ const FAST_FORWARD: u64 = 60;
 /// Game steps between saves: 30 seconds' worth.
 const STEPS_PER_SAVE: u64 = 30 * STEPS_PER_SECOND;
 
-/// How many slots the hotbar has.
-const HOTBAR_SLOTS: usize = 9;
+/// The player's drop table: beside the world's folder, so deleting the world keeps it.
+const DROPS_FILE: &str = "drops.json";
+/// How far off dropped items are still drawn, in blocks.
+const ITEMS_DRAWN_WITHIN: f32 = 48.0;
+/// How fast a thrown item leaves the player, in blocks a tick.
+const THROW_SPEED: f32 = 0.3;
 /// Distance, in blocks, at which fog is complete: the nearest edge of the loaded world,
 /// so the fade finishes before chunks stop.
 const FOG_END: f32 = (LOAD_RADIUS * CHUNK_X as i32) as f32;
+/// The fog with the camera in water or lava. Distances are near Minecraft's feel; the
+/// colours (linear RGB) are ours, the spring's after TFC's tint.
+///
+/// * `submersion`: What the camera is in.
+/// * `lit`: How well lit the camera's cell is, 0 to 1.
+fn underwater_fog(submersion: Submersion, lit: f32) -> FogSnapshot {
+    let (colour, start, end) = match submersion {
+        Submersion::Water => ([0.012, 0.055, 0.16], -4.0, 40.0),
+        Submersion::SpringWater => ([0.05, 0.28, 0.25], -4.0, 32.0),
+        Submersion::Lava => ([0.6, 0.1, 0.0], 0.0, 1.5),
+    };
+    // Never quite black, so the water still reads as water in a cave. Lava lights itself.
+    let brightness = if submersion == Submersion::Lava {
+        1.0
+    } else {
+        lit.max(0.08)
+    };
+    FogSnapshot {
+        colour: colour.map(|c| c * brightness),
+        start,
+        end,
+        submerged: true,
+    }
+}
+
 /// Where the fade begins, as a fraction of [`FOG_END`].
 const FOG_START_FRACTION: f32 = 0.5;
 
@@ -96,8 +135,14 @@ pub struct Game {
     seed: u32,
     /// Whether the game wants the mouse grabbed for looking around.
     wants_capture: bool,
-    /// The block in each hotbar slot, or `None` for an empty slot.
-    hotbar: [Option<BlockId>; 9],
+    /// What's in each hotbar slot.
+    hotbar: Hotbar,
+    /// Survival or creative.
+    mode: GameMode,
+    /// The items lying about.
+    items: DroppedItems,
+    /// What breaking blocks gives.
+    drops: DropTable,
     /// Which hotbar slot is selected, 0 to 8.
     selected: usize,
     /// What the player breaks blocks with: sets how long each takes (see [`Tool`]). Bare
@@ -112,6 +157,10 @@ pub struct Game {
     calendar: Calendar,
     /// The weather round the camera.
     weather: LocalWeather,
+    /// The particles about.
+    particles: Particles,
+    /// Where the camera was at the last game tick.
+    last_eye: [f32; 3],
     /// Game steps taken, to pick out the ones that are a game tick.
     steps: u64,
     /// Scroll movement not yet turned into whole slot steps.
@@ -142,12 +191,16 @@ impl Game {
     /// * `folder`: The save's folder, or `None` to start afresh and save nothing.
     pub fn new(folder: Option<PathBuf>) -> Self {
         let saved = folder.as_deref().and_then(SavedGame::read);
-        let seed = saved.map_or(WORLD_SEED, |saved| saved.seed);
-        let start = saved.map_or([0.0, 0.0, 2.0], |saved| saved.eye);
+        let seed = saved.as_ref().map_or(WORLD_SEED, |saved| saved.seed);
+        let start = saved.as_ref().map_or([0.0, 0.0, 2.0], |saved| saved.eye);
+        let own_drops = folder
+            .as_deref()
+            .and_then(std::path::Path::parent)
+            .and_then(|data| std::fs::read_to_string(data.join(DROPS_FILE)).ok());
         let world = World::new(seed, start, folder);
 
         let mut camera = Camera::new(Point3::from(start));
-        if let Some(saved) = saved {
+        if let Some(saved) = &saved {
             camera.yaw = saved.yaw;
             camera.pitch = saved.pitch;
         } else {
@@ -162,26 +215,27 @@ impl Game {
             world,
             seed,
             wants_capture: true,
-            hotbar: [
-                Some(BlockId::Stone),
-                Some(BlockId::DIRT),
-                Some(BlockId::GRASS),
-                Some(BlockId::Lamp),
-                Some(BlockId::Sand),
-                Some(BlockId::Rock(
-                    Rock::Basalt,
-                    RockForm::Ore(Ore::Graded(Metal::NativeCopper, Grade::Rich)),
-                )),
-                Some(BlockId::TallGrass),
-                Some(BlockId::Snow),
-                Some(BlockId::Ice),
-            ],
+            hotbar: saved.as_ref().map(|saved| saved.hotbar).unwrap_or_default(),
+            mode: saved.as_ref().map(|saved| saved.mode).unwrap_or_default(),
+            items: DroppedItems::restore(
+                saved
+                    .as_ref()
+                    .map(|saved| saved.items.clone())
+                    .unwrap_or_default(),
+            ),
+            drops: DropTable::new(own_drops.as_deref(), u64::from(seed)),
             tool: Tool::HAND,
             breaking: Breaking::default(),
             break_armed: false,
-            selected: saved.map_or(0, |saved| saved.selected.min(HOTBAR_SLOTS - 1)),
-            calendar: saved.map_or_else(|| Calendar::new(STEPS_PER_SECOND), |saved| saved.calendar),
+            selected: saved
+                .as_ref()
+                .map_or(0, |saved| saved.selected.min(HOTBAR_SLOTS - 1)),
+            calendar: saved
+                .as_ref()
+                .map_or_else(|| Calendar::new(STEPS_PER_SECOND), |saved| saved.calendar),
             weather: LocalWeather::new(seed),
+            particles: Particles::new(u64::from(seed)),
+            last_eye: [0.0; 3],
             steps: 0,
             scroll_remainder: 0.0,
             show_debug: false,
@@ -198,6 +252,9 @@ impl Game {
             yaw: self.camera.yaw,
             pitch: self.camera.pitch,
             selected: self.selected,
+            mode: self.mode,
+            hotbar: self.hotbar,
+            items: self.items.all().to_vec(),
         };
         self.world.save_file(save::FILE, saved.to_bytes());
         time_if_slow!("saving", 2.0, self.world.save());
@@ -245,7 +302,64 @@ impl Game {
     /// frame (see [`World::set_block`]): the click is simply lost, as before.
     fn break_block(&mut self) {
         let Some(hit) = self.target() else { return };
-        let _ = self.world.remove_block(hit.block);
+        let Some(block) = self.world.block(hit.block) else {
+            return;
+        };
+        if self.world.remove_block(hit.block).is_ok() {
+            self.particles.broken(&self.world, hit.block, block);
+            if self.mode == GameMode::Survival {
+                self.drop_from(block, hit.block);
+            }
+            self.break_unsupported([hit.block[0], hit.block[1] + 1, hit.block[2]]);
+        }
+    }
+
+    /// Lets fall what a block that's been broken gives.
+    ///
+    /// * `block`: What it was.
+    /// * `cell`: Where it was.
+    fn drop_from(&mut self, block: BlockId, cell: [i32; 3]) {
+        for stack in self.drops.roll(block) {
+            let [x, y, z] = cell.map(|c| c as f32 + 0.5);
+            let velocity = self.drops.toss();
+            let item = DroppedItem::new(stack, [x, y - 0.25, z], velocity, BREAK_DELAY);
+            self.items.spawn(item);
+        }
+    }
+
+    /// Throws what's in the selected slot the way the player looks.
+    ///
+    /// * `all`: The whole stack, rather than one.
+    fn throw(&mut self, all: bool) {
+        let count = if all { u8::MAX } else { 1 };
+        let Some(stack) = self.hotbar.take(self.selected, count) else {
+            return;
+        };
+        let eye: [f32; 3] = self.camera.position.into();
+        let way: [f32; 3] = self.camera.forward().into();
+        let position = [eye[0], eye[1] - 0.3, eye[2]];
+        let velocity = way.map(|v| v * THROW_SPEED);
+        let item = DroppedItem::new(stack, position, velocity, THROW_DELAY);
+        self.items.spawn(item);
+    }
+
+    /// Puts the targeted block in the hand, as the middle button does in creative: selects
+    /// the slot that has it, or puts it in the selected one.
+    fn pick_block(&mut self) {
+        let Some(block) = self.target().and_then(|hit| self.world.block(hit.block)) else {
+            return;
+        };
+        // A pile is picked as the single thing it's made of.
+        let block = block.as_item();
+        match self.hotbar.slot_of(block) {
+            Some(slot) => self.selected = slot,
+            None => {
+                self.hotbar.0[self.selected] = Some(ItemStack {
+                    item: block,
+                    count: 1,
+                });
+            }
+        }
     }
 
     /// What the player is aiming at, and how long it takes to break with the tool in hand.
@@ -282,7 +396,44 @@ impl Game {
 
     /// The block in the selected hotbar slot, or `None` if that slot is empty.
     fn selected_block(&self) -> Option<BlockId> {
-        self.hotbar[self.selected]
+        self.hotbar.0[self.selected].map(|stack| stack.item)
+    }
+
+    /// Puts one more of the held item on a pile, keeping any water round it.
+    ///
+    /// * `pos`: Where the pile is.
+    /// * `pile`: What it becomes.
+    fn add_to_pile(&mut self, pos: [i32; 3], pile: BlockId) {
+        let water = self.world.fluid(pos);
+        if self.world.set_block(pos, pile).is_err() {
+            return;
+        }
+        // A full block of leaves can hold water too, so this only fails if the world is
+        // busy, and then only the water is lost.
+        if water.is_some() {
+            let _ = self.world.set_fluid(pos, water);
+        }
+        if self.mode == GameMode::Survival {
+            self.hotbar.take(self.selected, 1);
+        }
+    }
+
+    /// Breaks what was lying or growing on a block that has just gone, with its drops.
+    ///
+    /// * `pos`: The cell above it.
+    fn break_unsupported(&mut self, pos: [i32; 3]) {
+        let below = self.world.block([pos[0], pos[1] - 1, pos[2]]);
+        let (Some(block), Some(below)) = (self.world.block(pos), below) else {
+            return;
+        };
+        if block.rests_on(below) {
+            return;
+        }
+        // Not `remove_block`: that takes snow off a layer at a time.
+        let left = self.world.fluid(pos).map_or(BlockId::Air, BlockId::Water);
+        if self.world.set_block(pos, left).is_ok() && self.mode == GameMode::Survival {
+            self.drop_from(block, pos);
+        }
     }
 
     /// Places the selected block against the face of the targeted block.
@@ -295,6 +446,13 @@ impl Game {
         let Some(block) = self.selected_block() else {
             return;
         };
+        // Clicking a loose rock or fallen leaves with more of the same adds to the pile.
+        // A full one is clicked on like anything else.
+        let target = self.world.block(hit.block);
+        if let Some(pile) = target.and_then(|target| target.piled_with(block)) {
+            self.add_to_pile(hit.block, pile);
+            return;
+        }
         let cell = [
             hit.block[0] + hit.normal[0],
             hit.block[1] + hit.normal[1],
@@ -315,7 +473,35 @@ impl Game {
         {
             return;
         }
-        let _ = self.world.set_block(cell, block);
+        // Sticks, loose rocks and such can't hang in the air or off a wall.
+        let below = [cell[0], cell[1] - 1, cell[2]];
+        if !self
+            .world
+            .block(below)
+            .is_some_and(|below| block.rests_on(below))
+        {
+            return;
+        }
+        // What can stand in water goes into still fresh or salt water without pushing it
+        // out, as TFC's waterloggable blocks do.
+        let water = match self.world.block(cell) {
+            Some(BlockId::Water(fluid @ (Fluid::Fresh | Fluid::Salt)))
+                if block.can_hold_fluid() =>
+            {
+                Some(fluid)
+            }
+            _ => None,
+        };
+        if self.world.set_block(cell, block).is_err() {
+            return;
+        }
+        if water.is_some() {
+            // Edits are made at once, so this can't be busy if that one wasn't.
+            let _ = self.world.set_fluid(cell, water);
+        }
+        if self.mode == GameMode::Survival {
+            self.hotbar.take(self.selected, 1);
+        }
     }
 
     /// Whether the game wants the mouse grabbed.
@@ -362,34 +548,113 @@ impl Game {
         };
         let time = self.calendar.time_of_day();
         let weather = self.weather.snapshot();
+        let daylight = dim(time.daylight(), weather.level);
         FrameSnapshot {
             view_proj,
             visible_sections,
-            target_block: if self.wants_capture {
-                self.target().map(|hit| hit.block)
-            } else {
-                None
-            },
+            target_shape: self
+                .target()
+                .filter(|_| self.wants_capture)
+                .map_or_else(Vec::new, |hit| self.world.shape(hit.block)),
             crack: self.breaking.crack(),
-            daylight: dim(time.daylight(), weather.level),
+            crack_shape: self
+                .breaking
+                .crack()
+                .map_or_else(Vec::new, |crack| self.world.shape(crack.cell)),
+            daylight,
             sky_colour: cloud_over(time.sky_colour(), weather.level),
             sun_direction: time.sun_direction(),
             time_of_year: self.calendar.fraction_of_year(),
             warmth_of_year: self.calendar.warmth_of_year(),
             hud: HudSnapshot {
-                hotbar: self.hotbar,
+                hotbar: self.hotbar.0,
                 selected: self.selected,
+                counts: self.mode == GameMode::Survival,
+                tooltip: self.tooltip(),
             },
+            items: self.item_sprites(),
             eye: self.camera.position.into(),
-            fog: FogSnapshot {
-                colour: cloud_over(time.horizon_colour(), weather.level),
-                start: FOG_END * FOG_START_FRACTION,
-                end: FOG_END,
-            },
+            fog: self.fog(cloud_over(time.horizon_colour(), weather.level), daylight),
             weather,
+            particles: self.particles.sprites(self.between_ticks()),
             debug_lines,
             ui_scale: window.scale_factor as f32,
         }
+    }
+
+    /// What the tooltip says, if a block is being looked at (and, as for its outline, the
+    /// mouse is captured).
+    fn tooltip(&self) -> Option<Tooltip> {
+        let hit = self.target().filter(|_| self.wants_capture)?;
+        let block = self.world.block(hit.block)?;
+        let item = block.as_item();
+        Some(Tooltip {
+            item,
+            name: display_name(item),
+            tool: needed_tool(self.selected_block(), block),
+            gives: self.drops.gives(block),
+        })
+    }
+
+    /// The fog this frame: the distance haze in air, or close and coloured with the
+    /// camera in water or lava.
+    ///
+    /// * `horizon`: The colour distant terrain fades to in air.
+    /// * `daylight`: How much sky light reaches the ground, 0 to 1.
+    fn fog(&self, horizon: [f32; 3], daylight: f32) -> FogSnapshot {
+        let eye: [f32; 3] = self.camera.position.into();
+        let Some(submersion) = self.world.submerged_in(eye) else {
+            return FogSnapshot {
+                colour: horizon,
+                start: FOG_END * FOG_START_FRACTION,
+                end: FOG_END,
+                submerged: false,
+            };
+        };
+        let cell = eye.map(|v| v.floor() as i32);
+        let sky = f32::from(self.world.sky_light(cell)) / 15.0 * daylight;
+        let lit = sky.max(f32::from(self.world.block_light(cell)) / 15.0);
+        underwater_fog(submersion, lit)
+    }
+
+    /// The dropped items near enough to draw, as they are between the last tick and the
+    /// next.
+    fn item_sprites(&self) -> Vec<ItemSprite> {
+        let eye: [f32; 3] = self.camera.position.into();
+        let between = self.between_ticks();
+        self.items
+            .all()
+            .iter()
+            .filter(|item| (0..3).all(|i| (item.position[i] - eye[i]).abs() < ITEMS_DRAWN_WITHIN))
+            .map(|item| {
+                let mut position: [f32; 3] = std::array::from_fn(|i| {
+                    item.previous[i] + (item.position[i] - item.previous[i]) * between
+                });
+                let cell = position.map(|v| v.floor() as i32);
+                let age = item.age as f32 + between;
+                // It bobs as it turns, a little above where it lies.
+                position[1] += 0.06 + 0.05 * (age * 0.1).sin();
+                let climate =
+                    self.world
+                        .climate_at(cell[0], cell[2])
+                        .map_or([10.0, 250.0, 0.0, 0.0], |c| {
+                            [
+                                c.temperature,
+                                c.rainfall,
+                                c.rain_variance,
+                                c.base_groundwater,
+                            ]
+                        });
+                ItemSprite {
+                    item: item.stack.item,
+                    position,
+                    angle: age / 20.0,
+                    climate,
+                    light: [self.world.sky_light(cell), self.world.block_light(cell)]
+                        .map(|level| f32::from(level) / 15.0),
+                }
+            })
+            .collect()
     }
 
     /// Gathers what the debug screen shows this frame.
@@ -420,6 +685,7 @@ impl Game {
             }),
             forest: self.world.forest_type_at(x, z),
             date: self.calendar.date(),
+            mode: self.mode,
             // Unlike the outline, shown even while the mouse is free.
             target: self.target().and_then(|hit| {
                 Some(Target {
@@ -466,6 +732,17 @@ impl Game {
         if can_edit && input.mouse_pressed(MouseButton::Right) {
             self.place_block();
         }
+        if self.wants_capture {
+            if input.key_pressed(Key::G) {
+                self.mode = self.mode.toggled();
+            }
+            if input.key_pressed(Key::Q) {
+                self.throw(input.key_down(Key::LControl));
+            }
+            if self.mode == GameMode::Creative && input.mouse_pressed(MouseButton::Middle) {
+                self.pick_block();
+            }
+        }
         self.update_breaking(input, dt, can_edit);
 
         let forward = axis(input, Key::W, Key::S);
@@ -490,14 +767,51 @@ impl Game {
             .is_multiple_of(STEPS_PER_SECOND / TICKS_PER_SECOND)
         {
             self.world.tick_fluids();
+            self.world
+                .tick_weather(self.camera.position.into(), &self.calendar);
             self.weather
                 .tick(&self.world, self.camera.position.into(), &self.calendar);
+            self.tick_particles();
+            let world = &self.world;
+            self.items.tick(
+                |cell| world.block(cell),
+                self.camera.position.into(),
+                &mut self.hotbar,
+            );
         }
         if self.steps.is_multiple_of(STEPS_PER_SAVE) {
             self.save();
         }
         if input.key_pressed(Key::Y) {
             self.calendar.skip_days(self.calendar.days_in_month());
+        }
+    }
+
+    /// How far the moment is from the last game tick to the next, 0 to 1.
+    fn between_ticks(&self) -> f32 {
+        let per_tick = STEPS_PER_SECOND / TICKS_PER_SECOND;
+        (self.steps % per_tick) as f32 / per_tick as f32
+    }
+
+    /// Moves the particles on a game tick, and lets the blocks round the camera make more.
+    fn tick_particles(&mut self) {
+        let eye: [f32; 3] = self.camera.position.into();
+        let conditions = Conditions {
+            eye,
+            moved: eye != self.last_eye,
+            calendar: &self.calendar,
+            weather: self.weather.weather(),
+            precipitating: self.weather.raining(),
+        };
+        self.particles.tick(&self.world, &conditions);
+        self.last_eye = eye;
+        // Bits fly off the block being dug.
+        if self.breaking.crack().is_some()
+            && let Some(hit) = self.target()
+            && let Some(block) = self.world.block(hit.block)
+        {
+            self.particles
+                .chip(&self.world, hit.block, block, hit.normal);
         }
     }
 
@@ -552,6 +866,15 @@ mod tests {
         game.camera.position = Point3::new(70.5, 190.0, -20.25);
         game.camera.yaw = 1.25;
         game.selected = 4;
+        game.mode = GameMode::Creative;
+        game.hotbar.0[2] = Some(stone(12));
+        game.throw(false); // nothing in slot 4
+        game.items.spawn(DroppedItem::new(
+            stone(3),
+            [70.5, 195.0, -20.5],
+            [0.0; 3],
+            10,
+        ));
         game.calendar.skip_days(11);
         // A chunk built in, at the point the game will start from next time.
         game.world = World::new(WORLD_SEED, [70.5, 190.0, -20.25], Some(folder.0.clone()));
@@ -566,6 +889,168 @@ mod tests {
         assert_eq!(game.calendar, calendar);
         assert_eq!(game.world.block([70, 200, -20]), Some(BlockId::Lamp));
         assert_eq!(game.world.block([71, 200, -20]), Some(BlockId::Air));
+        assert_eq!(game.mode, GameMode::Creative);
+        assert_eq!(game.hotbar.0[2], Some(stone(12)));
+        assert_eq!(game.items.all()[0].stack, stone(3));
+    }
+
+    // Items
+
+    /// A game looking straight down at a stone floor three blocks below.
+    fn over_stone() -> (Game, [i32; 3]) {
+        let mut game = Game::new(None);
+        game.camera.position = Point3::new(8.5, 203.0, 8.5);
+        game.camera.pitch = -1.55;
+        let cell = [8, 200, 8];
+        for x in 6..11 {
+            for z in 6..11 {
+                game.world.set_block([x, 200, z], BlockId::Stone).unwrap();
+            }
+        }
+        (game, cell)
+    }
+
+    fn stone(count: u8) -> ItemStack {
+        ItemStack {
+            item: BlockId::Stone,
+            count,
+        }
+    }
+
+    #[test]
+    fn a_new_game_carries_nothing_and_is_survival() {
+        let game = Game::new(None);
+        assert_eq!(game.hotbar, Hotbar::default());
+        assert_eq!(game.mode, GameMode::Survival);
+    }
+
+    #[test]
+    fn breaking_drops_the_block_in_survival_and_not_in_creative() {
+        for (mode, dropped) in [(GameMode::Survival, 1), (GameMode::Creative, 0)] {
+            let (mut game, cell) = over_stone();
+            game.mode = mode;
+            game.break_block();
+            assert_eq!(game.world.block(cell), Some(BlockId::Air));
+            assert_eq!(game.items.all().len(), dropped, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn placing_uses_up_the_stack_in_survival_and_not_in_creative() {
+        for (mode, left) in [
+            (GameMode::Survival, None),
+            (GameMode::Creative, Some(stone(1))),
+        ] {
+            let (mut game, cell) = over_stone();
+            game.mode = mode;
+            game.hotbar.0[0] = Some(stone(1));
+            game.place_block();
+            assert_eq!(
+                game.world.block([cell[0], cell[1] + 1, cell[2]]),
+                Some(BlockId::Stone)
+            );
+            assert_eq!(game.hotbar.0[0], left, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn a_stick_cant_go_on_a_wall_and_comes_away_with_its_ground() {
+        let stick = BlockId::Stick(worldgen::litter::StickShape::ALL[0]);
+        let (mut game, cell) = over_stone();
+        game.hotbar.0[0] = Some(ItemStack {
+            item: stick,
+            count: 2,
+        });
+        // Against the side of a block with nothing under the space.
+        game.world.set_block([8, 202, 7], BlockId::Stone).unwrap();
+        game.camera.position = Point3::new(8.5, 202.5, 9.5);
+        game.camera.yaw = 0.0;
+        game.camera.pitch = 0.0;
+        game.place_block();
+        assert_eq!(game.world.block([8, 202, 8]), Some(BlockId::Air));
+        assert_eq!(game.hotbar.0[0].map(|s| s.count), Some(2), "none used up");
+
+        // On the floor it goes, and leaves when the floor does.
+        game.camera.position = Point3::new(8.5, 203.0, 8.5);
+        game.camera.pitch = -1.55;
+        game.place_block();
+        let above = [cell[0], cell[1] + 1, cell[2]];
+        assert_eq!(game.world.block(above), Some(stick));
+        game.world.set_block(cell, BlockId::Air).unwrap();
+        game.break_unsupported(above);
+        assert_eq!(game.world.block(above), Some(BlockId::Air));
+    }
+
+    #[test]
+    fn a_held_rock_joins_the_one_on_the_ground() {
+        use worldgen::rock::{Pebbles, Rock, RockForm};
+        let rock = |n| BlockId::Rock(Rock::Granite, RockForm::Loose(n));
+        let (mut game, cell) = over_stone();
+        let above = [cell[0], cell[1] + 1, cell[2]];
+        game.world.set_block(above, rock(Pebbles::One)).unwrap();
+        game.world.set_fluid(above, Some(Fluid::Fresh)).unwrap();
+        game.hotbar.0[0] = Some(ItemStack {
+            item: rock(Pebbles::One),
+            count: 3,
+        });
+        game.place_block();
+        game.place_block();
+        assert_eq!(game.world.block(above), Some(rock(Pebbles::Three)));
+        assert_eq!(
+            game.world.fluid(above),
+            Some(Fluid::Fresh),
+            "still under water"
+        );
+        assert_eq!(game.hotbar.0[0].map(|s| s.count), Some(1));
+        // The pile is full: nothing goes on top of it.
+        game.place_block();
+        assert_eq!(game.hotbar.0[0].map(|s| s.count), Some(1));
+    }
+
+    #[test]
+    fn a_rock_put_into_water_leaves_the_water_there() {
+        use worldgen::rock::{Pebbles, Rock, RockForm};
+        let rock = BlockId::Rock(Rock::Granite, RockForm::Loose(Pebbles::One));
+        for (block, held) in [(rock, Some(Fluid::Fresh)), (BlockId::Stone, None)] {
+            let (mut game, cell) = over_stone();
+            let above = [cell[0], cell[1] + 1, cell[2]];
+            game.world
+                .set_block(above, BlockId::Water(Fluid::Fresh))
+                .unwrap();
+            game.hotbar.0[0] = Some(ItemStack {
+                item: block,
+                count: 1,
+            });
+            game.place_block();
+            assert_eq!(game.world.block(above), Some(block));
+            assert_eq!(game.world.fluid(above), held, "{block:?}");
+        }
+    }
+
+    #[test]
+    fn throwing_takes_one_or_the_whole_stack() {
+        let mut game = Game::new(None);
+        game.hotbar.0[0] = Some(stone(5));
+        game.throw(false);
+        assert_eq!(game.hotbar.0[0], Some(stone(4)));
+        game.throw(true);
+        assert_eq!(game.hotbar.0[0], None);
+        let counts: Vec<u8> = game.items.all().iter().map(|i| i.stack.count).collect();
+        assert_eq!(counts, [1, 4]);
+        game.throw(true); // an empty hand throws nothing
+        assert_eq!(game.items.all().len(), 2);
+    }
+
+    #[test]
+    fn the_middle_button_picks_the_block_looked_at() {
+        let (mut game, _) = over_stone();
+        game.hotbar.0[3] = Some(stone(2));
+        game.pick_block();
+        assert_eq!(game.selected, 3, "the slot that has it");
+        game.hotbar.0[3] = None;
+        game.selected = 6;
+        game.pick_block();
+        assert_eq!(game.hotbar.0[6], Some(stone(1)));
     }
 
     // Movement and looking
@@ -809,7 +1294,11 @@ mod tests {
     #[test]
     fn place_puts_the_selected_block_against_the_hit_face() {
         let mut game = flat_game(GROUND as f32 + 2.5);
-        game.selected = 1; // dirt
+        game.hotbar.0[1] = Some(ItemStack {
+            item: BlockId::DIRT,
+            count: 2,
+        });
+        game.selected = 1;
         game.place_block();
         assert_eq!(game.world.block(ABOVE_TOP), Some(BlockId::DIRT));
     }
@@ -817,7 +1306,7 @@ mod tests {
     #[test]
     fn an_empty_slot_places_nothing() {
         let mut game = flat_game(GROUND as f32 + 2.5);
-        game.hotbar[8] = None;
+        game.hotbar.0[8] = None;
         game.selected = 8;
         game.place_block();
         assert_eq!(game.world.block(ABOVE_TOP), Some(BlockId::Air));

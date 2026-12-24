@@ -7,7 +7,11 @@ var<uniform> camera: Camera;
 @vertex
 fn vs_main(@location(0) position: vec3<f32>) -> @builtin(position) vec4<f32> {
     // Positions are already in world space (see outline_vertices).
-    return camera.view_proj * vec4<f32>(position, 1.0);
+    var clip = camera.view_proj * vec4<f32>(position, 1.0);
+    // The lines lie on the block's own faces, so they're drawn as if a touch nearer, or
+    // the two would fight for the same depth. Reverse-Z: nearer is a larger z.
+    clip.z *= 1.002;
+    return clip;
 }
 
 @fragment

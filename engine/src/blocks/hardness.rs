@@ -128,10 +128,12 @@ impl BlockId {
             | GreenSand => (M::Soil, 0.75),
             Gravel => (M::Soil, 0.9),
             Snow => (M::Soil, 0.2),
+            // One layer comes off at a time.
+            SnowLayers(_) => (M::Soil, 0.15),
             PowderSnow => (M::Soil, 0.25),
             FallenLeaves(..) => (M::Plant, 0.0),
             // Ice.
-            Ice | SeaIce => (M::Ice, 0.75),
+            Ice | FrozenWater | SeaIce => (M::Ice, 0.75),
             Icicle(_) => (M::Ice, 0.5),
             // Wood.
             Wood(_, WoodPart::Log(_) | WoodPart::Bark) => (M::Wood, 3.0),

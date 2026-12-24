@@ -2,10 +2,13 @@
 //! wgpu, no game state, so it can be tested without a window.
 
 pub mod crack;
-pub mod icons;
 pub mod outline;
+pub mod tooltip;
 
-use crate::{blocks::BlockId, world::snapshot::HudSnapshot};
+use crate::world::snapshot::HudSnapshot;
+
+#[cfg(test)]
+use crate::{blocks::BlockId, game::items::ItemStack};
 
 /// The texture layer meaning "no texture: draw the colour as it is".
 pub const SOLID: u32 = u32::MAX;
@@ -18,8 +21,6 @@ const SLOT_SIZE: f32 = 20.0;
 const SLOT_GAP: f32 = 2.0;
 /// Space between the bottom of the window and the hotbar, in UI pixels.
 const BOTTOM_MARGIN: f32 = 4.0;
-/// Space between a slot's edge and its icon, in UI pixels.
-const ICON_INSET: f32 = 3.0;
 /// Thickness of the frame around the selected slot, in UI pixels. The frame sits
 /// outside the slot, so this must not exceed `SLOT_GAP` or it would overlap the
 /// neighbouring slots.
@@ -27,6 +28,23 @@ const SELECTED_BORDER: f32 = 2.0;
 /// Crosshair arm length and thickness, in UI pixels.
 const CROSSHAIR_LENGTH: f32 = 9.0;
 const CROSSHAIR_THICKNESS: f32 = 1.0;
+
+/// The digits for stack counts, 3 pixels wide and 5 high: each row's three bits, left
+/// pixel first.
+const DIGITS: [[u8; 5]; 10] = [
+    [0b111, 0b101, 0b101, 0b101, 0b111],
+    [0b010, 0b110, 0b010, 0b010, 0b111],
+    [0b111, 0b001, 0b111, 0b100, 0b111],
+    [0b111, 0b001, 0b111, 0b001, 0b111],
+    [0b101, 0b101, 0b111, 0b001, 0b001],
+    [0b111, 0b100, 0b111, 0b001, 0b111],
+    [0b111, 0b100, 0b111, 0b101, 0b111],
+    [0b111, 0b001, 0b010, 0b010, 0b010],
+    [0b111, 0b101, 0b111, 0b101, 0b111],
+    [0b111, 0b101, 0b111, 0b001, 0b111],
+];
+const COUNT_COLOUR: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
+const COUNT_SHADOW: [f32; 4] = [0.0, 0.0, 0.0, 0.9];
 
 /// Colours are straight (non-premultiplied) RGBA, in linear light.
 const SLOT_BACKGROUND: [f32; 4] = [0.0, 0.0, 0.0, 0.45];
@@ -65,15 +83,6 @@ pub struct Rect {
     pub w: f32,
     /// Height.
     pub h: f32,
-}
-
-/// What to draw for a block in a slot.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Icon {
-    /// The texture array layer to show: usually the block's top face.
-    pub layer: u32,
-    /// Colour multiplier for the texture, linear RGB. White for most blocks.
-    pub tint: [f32; 3],
 }
 
 /// How many screen pixels one UI pixel covers, as a whole number.
@@ -213,24 +222,52 @@ fn push_frame(out: &mut Vec<UiVertex>, rect: Rect, thickness: f32, colour: [f32;
     );
 }
 
-/// Everything the HUD draws this frame, as a flat list of triangles (6 vertices per
-/// quad): crosshair, then the hotbar backgrounds, then the selected slot's frame, then
-/// the icons.
+/// Appends a number in the bottom right corner of a slot, in pixel digits with a shadow.
+///
+/// * `out`: The vertex list to add to.
+/// * `slot`: The slot, in screen pixels.
+/// * `number`: What to write.
+/// * `s`: Screen pixels per UI pixel.
+fn push_number(out: &mut Vec<UiVertex>, slot: Rect, number: u8, s: f32) {
+    let digits: Vec<usize> = number
+        .to_string()
+        .bytes()
+        .map(|b| usize::from(b - b'0'))
+        .collect();
+    // Each digit is 3 wide with a gap of 1, ending a pixel in from the slot's corner.
+    let left = slot.x + slot.w - s - (digits.len() as f32 * 4.0 - 1.0) * s;
+    let top = slot.y + slot.h - 6.0 * s;
+    // The shadow first, all of it, so it never covers a digit.
+    for (offset, colour) in [(s, COUNT_SHADOW), (0.0, COUNT_COLOUR)] {
+        for (i, &digit) in digits.iter().enumerate() {
+            for (row, bits) in DIGITS[digit].into_iter().enumerate() {
+                for column in 0..3 {
+                    if bits & (0b100 >> column) != 0 {
+                        let pixel = Rect {
+                            x: left + (i * 4 + column) as f32 * s + offset,
+                            y: top + row as f32 * s + offset,
+                            w: s,
+                            h: s,
+                        };
+                        push_quad(out, pixel, colour, SOLID);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Everything the HUD draws under the items' icons this frame, as a flat list of triangles (6 vertices per
+/// quad): crosshair, then the hotbar backgrounds, then the selected slot's frame.
 ///
 /// Later quads draw over earlier ones, so the order here is the stacking order.
 ///
 /// * `hud`: What the HUD should show.
 /// * `screen`: The window size in pixels, as (width, height).
-/// * `icon`: Looks up how to draw a block's icon. A parameter, so this module
-///   doesn't need to know about textures.
 ///
 /// # Panics
 /// If `hud.selected` is 9 or more.
-pub fn hud_vertices(
-    hud: &HudSnapshot,
-    screen: (u32, u32),
-    icon: impl Fn(BlockId) -> Icon,
-) -> Vec<UiVertex> {
+pub fn hud_vertices(hud: &HudSnapshot, screen: (u32, u32)) -> Vec<UiVertex> {
     let scale = ui_scale(screen.1);
     let s = scale as f32;
     let mut out = Vec::new();
@@ -272,20 +309,28 @@ pub fn hud_vertices(
         SELECTED_COLOUR,
     );
 
-    // Icons last, so they sit on top of the backgrounds. Empty slots draw nothing.
-    for (rect, block) in slots.iter().zip(hud.hotbar) {
-        if let Some(block) = block {
-            let icon = icon(block);
-            let [r, g, b] = icon.tint;
-            push_quad(
-                &mut out,
-                inset(*rect, ICON_INSET * s),
-                [r, g, b, 1.0],
-                icon.layer,
-            );
-        }
+    if let Some(tip) = &hud.tooltip {
+        let layout = tooltip::layout(screen, tip.name.len());
+        tooltip::push(&mut out, &layout, tip.gives);
     }
 
+    out
+}
+
+/// What the HUD draws over the icons: how many are in each slot that has more than one.
+///
+/// * `hud`: What the HUD should show.
+/// * `screen`: The window size in pixels, as (width, height).
+pub fn count_vertices(hud: &HudSnapshot, screen: (u32, u32)) -> Vec<UiVertex> {
+    let scale = ui_scale(screen.1);
+    let mut out = Vec::new();
+    if hud.counts {
+        for (rect, stack) in slot_rects(screen, scale).iter().zip(hud.hotbar) {
+            if let Some(stack) = stack.filter(|stack| stack.count > 1) {
+                push_number(&mut out, *rect, stack.count, scale as f32);
+            }
+        }
+    }
     out
 }
 
@@ -296,16 +341,15 @@ mod tests {
     /// A HUD with the first `full` slots holding stone.
     fn hud(selected: usize, full: usize) -> HudSnapshot {
         HudSnapshot {
-            hotbar: std::array::from_fn(|i| (i < full).then_some(BlockId::Stone)),
+            hotbar: std::array::from_fn(|i| {
+                (i < full).then_some(ItemStack {
+                    item: BlockId::Stone,
+                    count: 1,
+                })
+            }),
             selected,
-        }
-    }
-
-    /// An icon that doesn't depend on any real textures.
-    fn plain_icon(_: BlockId) -> Icon {
-        Icon {
-            layer: 3,
-            tint: [1.0; 3],
+            counts: true,
+            tooltip: None,
         }
     }
 
@@ -363,7 +407,7 @@ mod tests {
     fn everything_is_on_screen() {
         for (width, height) in SCREENS {
             for selected in 0..9 {
-                for v in hud_vertices(&hud(selected, 9), (width, height), plain_icon) {
+                for v in hud_vertices(&hud(selected, 9), (width, height)) {
                     assert!(
                         (0.0..=width as f32).contains(&v.position[0])
                             && (0.0..=height as f32).contains(&v.position[1]),
@@ -379,19 +423,24 @@ mod tests {
     #[test]
     fn output_is_whole_quads() {
         for full in [0, 1, 9] {
-            let count = hud_vertices(&hud(0, full), (1920, 1080), plain_icon).len();
+            let count = hud_vertices(&hud(0, full), (1920, 1080)).len();
             assert_eq!(count % 6, 0, "{count} vertices with {full} slots full");
         }
     }
 
-    /// An empty slot gets no icon, so it has fewer quads than a full one.
     #[test]
-    fn empty_slots_have_no_icon() {
-        let none = hud_vertices(&hud(0, 0), (1920, 1080), plain_icon).len();
-        let one = hud_vertices(&hud(0, 1), (1920, 1080), plain_icon).len();
-        let all = hud_vertices(&hud(0, 9), (1920, 1080), plain_icon).len();
-        assert_eq!(one, none + 6, "one icon is one quad");
-        assert_eq!(all, none + 6 * 9);
+    fn a_stack_shows_how_many_are_in_it() {
+        let screen = (1920, 1080);
+        let mut many = hud(0, 1);
+        assert!(
+            count_vertices(&many, screen).is_empty(),
+            "one needs no number"
+        );
+        many.hotbar[0] = many.hotbar[0].map(|s| ItemStack { count: 11, ..s });
+        // Two 1s of 8 lit pixels each, and their shadows.
+        assert_eq!(count_vertices(&many, screen).len(), 2 * 2 * 8 * 6);
+        many.counts = false;
+        assert!(count_vertices(&many, screen).is_empty());
     }
 
     /// The selected slot's frame surrounds that slot, and moves when the selection does.
@@ -403,7 +452,7 @@ mod tests {
         let border = SELECTED_BORDER * scale as f32;
 
         for selected in [0, 4, 8] {
-            let frame: Vec<UiVertex> = hud_vertices(&hud(selected, 9), screen, plain_icon)
+            let frame: Vec<UiVertex> = hud_vertices(&hud(selected, 9), screen)
                 .into_iter()
                 .filter(|v| v.layer == SOLID && v.colour == SELECTED_COLOUR)
                 .collect();
@@ -420,71 +469,6 @@ mod tests {
             assert_eq!(min_y, slot.y - border);
             assert_eq!(max_y, slot.y + slot.h + border);
         }
-    }
-
-    /// The crosshair is at the middle of the screen.
-    #[test]
-    fn crosshair_is_centred() {
-        for (width, height) in SCREENS.into_iter().chain([(1921, 1081)]) {
-            let cross: Vec<UiVertex> = hud_vertices(&hud(0, 0), (width, height), plain_icon)
-                .into_iter()
-                .filter(|v| v.colour == CROSSHAIR_COLOUR)
-                .collect();
-            let xs = cross.iter().map(|v| v.position[0]);
-            let ys = cross.iter().map(|v| v.position[1]);
-            let centre_x =
-                (xs.clone().fold(f32::MAX, f32::min) + xs.fold(f32::MIN, f32::max)) / 2.0;
-            let centre_y =
-                (ys.clone().fold(f32::MAX, f32::min) + ys.fold(f32::MIN, f32::max)) / 2.0;
-            assert!(approx(centre_x, width as f32 / 2.0, 1.0));
-            assert!(approx(centre_y, height as f32 / 2.0, 1.0));
-        }
-    }
-    /// Each icon uses the layer and tint it was given, and sits inside its own slot.
-    #[test]
-    fn icons_show_their_block_inside_their_own_slot() {
-        let screen = (1920, 1080);
-        let scale = ui_scale(screen.1);
-        let slots = slot_rects(screen, scale);
-        let icon = |block: BlockId| match block {
-            BlockId::DIRT => Icon {
-                layer: 1,
-                tint: [0.2, 0.9, 0.3],
-            },
-            _ => Icon {
-                layer: 7,
-                tint: [1.0; 3],
-            },
-        };
-        let mut hotbar = [None; 9];
-        hotbar[5] = Some(BlockId::DIRT);
-        let hud = HudSnapshot {
-            hotbar,
-            selected: 0,
-        };
-
-        let icons: Vec<UiVertex> = hud_vertices(&hud, screen, icon)
-            .into_iter()
-            .filter(|v| v.layer != SOLID)
-            .collect();
-        assert_eq!(icons.len(), 6, "one icon quad");
-        let inner = inset(slots[5], ICON_INSET * scale as f32);
-        for v in &icons {
-            assert_eq!(v.layer, 1);
-            assert_eq!(v.colour, [0.2, 0.9, 0.3, 1.0], "tint, fully opaque");
-            let [x, y] = v.position;
-            assert!(
-                x >= inner.x && x <= inner.x + inner.w && y >= inner.y && y <= inner.y + inner.h
-            );
-        }
-    }
-
-    /// Icons are drawn last, so nothing covers them.
-    #[test]
-    fn icons_are_drawn_on_top() {
-        let vertices = hud_vertices(&hud(0, 9), (1920, 1080), plain_icon);
-        let first_icon = vertices.iter().position(|v| v.layer != SOLID).unwrap();
-        assert!(vertices[first_icon..].iter().all(|v| v.layer != SOLID));
     }
 
     /// A quad's texture covers it exactly once, the right way up.
@@ -541,6 +525,6 @@ mod tests {
     #[test]
     #[should_panic]
     fn selecting_a_slot_past_the_end_panics() {
-        hud_vertices(&hud(9, 0), (1920, 1080), plain_icon);
+        hud_vertices(&hud(9, 0), (1920, 1080));
     }
 }

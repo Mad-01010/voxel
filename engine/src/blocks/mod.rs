@@ -7,9 +7,11 @@
 //! Nothing here knows about chunks, meshing or wgpu.
 
 pub mod appearance;
+pub mod display;
 pub mod hardness;
 pub mod liquid;
 pub mod models;
+pub mod name;
 pub mod plants;
 
 use serde::{Deserialize, Serialize};
@@ -28,18 +30,18 @@ use worldgen::{
     litter::StickShape,
     ore::Metal,
     plants::{
-        ColumnPlant, Coral, CreepingPlant, GrassHeight, GrassSpecies, Groundcover, Half, Kelp,
-        KelpPart, Plant, RotatablePlant, TallPlant,
+        ColumnPlant, Coral, CreepingPlant, Footing, GrassHeight, GrassSpecies, Groundcover, Half,
+        Kelp, KelpPart, Plant, RotatablePlant, TallPlant,
     },
-    rock::{Rock, RockForm, SpikePart},
+    rock::{Pebbles, Rock, RockForm, SpikePart},
     soil::{Kaolin, Soil, SoilBlock},
     wood::{Layers, Wood, WoodPart},
 };
 
 use liquid::{Liquid, LiquidState};
 use models::{
-    Cuboid, FALLEN_LEAVES, PINECONE, SPIKE_BASE, SPIKE_MIDDLE, SPIKE_TIP, STICK_1, STICK_2,
-    STICK_3, STICK_4, THIN_SPIKE, THIN_SPIKE_TIP, TWIG, loose_rock_model, small_ore_model,
+    Cuboid, FALLEN_LEAVES, PINECONE, SNOW_LAYERS, SPIKE_BASE, SPIKE_MIDDLE, SPIKE_TIP, STICK_1,
+    STICK_2, STICK_3, STICK_4, THIN_SPIKE, THIN_SPIKE_TIP, TWIG, loose_rock_model, small_ore_model,
 };
 
 /// How a block is drawn, which also decides how it hides and lights its neighbours.
@@ -107,6 +109,113 @@ pub enum Model {
     },
 }
 
+/// The most layers the weather piles snow up to (TFC's `placeSnowOrSnowPileAt`).
+pub const MAX_SNOW_LAYERS: u8 = 7;
+
+/// The plants snow buries, by TFC's names (`#tfc:can_be_snow_piled`).
+const SNOW_PILED_PLANTS: [&str; 76] = [
+    "athyrium_fern",
+    "canna",
+    "goldenrod",
+    "pampas_grass",
+    "rose",
+    "beachgrass",
+    "bluegrass",
+    "bromegrass",
+    "fountain_grass",
+    "orchard_grass",
+    "ryegrass",
+    "scutch_grass",
+    "timothy_grass",
+    "raddia_grass",
+    "red_oat_grass",
+    "allium",
+    "anthurium",
+    "bear_grass",
+    "blood_lily",
+    "blue_ginger",
+    "blue_orchid",
+    "butterfly_milkweed",
+    "black_orchid",
+    "calendula",
+    "cobblestone_lichen",
+    "cornflower",
+    "dandelion",
+    "desert_flame",
+    "edelweiss",
+    "elegant_sunburst_lichen",
+    "fan_palm",
+    "field_horsetail",
+    "foxglove",
+    "grape_hyacinth",
+    "heliconia",
+    "heather",
+    "houstonia",
+    "kangaroo_paw",
+    "king_fern",
+    "labrador_tea",
+    "lady_fern",
+    "lily_of_the_valley",
+    "lilac",
+    "meads_milkweed",
+    "morning_glory",
+    "moss",
+    "nasturtium",
+    "ostrich_fern",
+    "oxeye_daisy",
+    "philodendron",
+    "poppy",
+    "primrose",
+    "pulsatilla",
+    "ramunda",
+    "reindeer_lichen",
+    "red_sealing_wax_palm",
+    "sacred_datura",
+    "sapphire_tower",
+    "silver_spurflower",
+    "snapdragon_pink",
+    "snapdragon_red",
+    "snapdragon_white",
+    "snapdragon_yellow",
+    "strelitzia",
+    "sunflower",
+    "switchgrass",
+    "sword_fern",
+    "tall_fescue_grass",
+    "toquilla_palm",
+    "trillium",
+    "tropical_milkweed",
+    "tulip_orange",
+    "tulip_pink",
+    "tulip_red",
+    "tulip_white",
+    "ivy",
+];
+
+/// The plants ice freezes round, by TFC's names (`#tfc:can_be_ice_piled`).
+const ICE_PILED_PLANTS: [&str; 20] = [
+    "arrowhead",
+    "badderlocks",
+    "bur_reed",
+    "cattail",
+    "cordgrass",
+    "duckweed",
+    "green_algae",
+    "lotus",
+    "marigold",
+    "phragmite",
+    "pickerelweed",
+    "pistia",
+    "red_algae",
+    "sargassum",
+    "sea_lavender",
+    "water_canna",
+    "white_water_lily",
+    "purple_water_lily",
+    "yellow_water_lily",
+    "water_taro",
+];
+
 /// What a cell of the world is made of.
 ///
 /// Most blocks are a single named kind. Rocks come in 21 types and many forms each (raw,
@@ -145,8 +254,16 @@ pub enum BlockId {
     /// What still lava turns to when water touches it. Solid.
     Obsidian,
     Snow,
-    /// Ice, plain or packed.
+    /// Ice, plain or packed, as worldgen lays it. It never thaws.
     Ice,
+    /// Fresh water the weather has frozen over (TFC's vanilla ice from
+    /// `IcePileBlock.placeIcePileOrIce`, and its `ice_pile`): it thaws back to water. What it
+    /// froze round, if anything, is kept beside it (see `crate::world::chunk::Buried`).
+    FrozenWater,
+    /// Snow the weather has laid, 1 to [`MAX_SNOW_LAYERS`] layers of an eighth of a block
+    /// each (vanilla's snow and TFC's `snow_pile`). A plant or loose thing it buried is kept
+    /// beside it (see `crate::world::chunk::Buried`).
+    SnowLayers(u8),
     /// The frozen top of the sea.
     SeaIce,
     // Beach sands, by colour.
@@ -201,6 +318,9 @@ pub enum BlockId {
     /// the column's tip. Only the five woods in `plants::table::KRUMMHOLZ_WOODS` have
     /// one.
     Krummholz(Wood, bool),
+    /// A krummholz with snow on it (TFC's `snowy` state): the same, with a layer of snow
+    /// round its foot.
+    SnowyKrummholz(Wood, bool),
     /// A stick on the forest floor, in one of TFC's four shapes. Cutout boxes.
     Stick(StickShape),
     /// A pinecone on the floor of a cold forest. Cutout boxes.
@@ -288,9 +408,11 @@ pub enum BlockId {
 }
 
 impl BlockId {
-    /// Entisol dirt: the dirt you start with.
+    /// Entisol dirt, for tests that want some.
+    #[cfg(test)]
     pub const DIRT: BlockId = BlockId::Soil(SoilBlock::Dirt, Soil::Entisol);
     /// Entisol grass.
+    #[cfg(test)]
     pub const GRASS: BlockId = BlockId::Soil(SoilBlock::Grass, Soil::Entisol);
 
     /// How the block is drawn, or `None` for `Air`, which isn't drawn at all.
@@ -300,9 +422,8 @@ impl BlockId {
         use BlockId::*;
         Some(match self {
             Air => return None,
-            Stone | Lamp | Lava | Obsidian | Sand | Gravel | Snow | Ice | SeaIce | Soil(..) => {
-                RenderLayer::Solid
-            }
+            Stone | Lamp | Lava | Obsidian | Sand | Gravel | Snow | Ice | FrozenWater | SeaIce
+            | Soil(..) => RenderLayer::Solid,
             Water(_) | FlowingWater(..) => RenderLayer::Translucent,
             FlowingLava(_) => RenderLayer::Cutout,
             YellowSand | RedSand | BrownSand | WhiteSand | PinkSand | BlackSand | GreenSand => {
@@ -331,6 +452,8 @@ impl BlockId {
             Wood(_, WoodPart::Leaves | WoodPart::Twig)
             | FallenLeaves(..)
             | Krummholz(..)
+            | SnowyKrummholz(..)
+            | SnowLayers(_)
             | FruitLeaves(_) => RenderLayer::Cutout,
             Wood(..) => RenderLayer::Solid,
         })
@@ -358,7 +481,12 @@ impl BlockId {
         match self {
             BlockId::TallGrass | BlockId::ShortGrass(..) => Model::Cross,
             BlockId::Plant(plant) => Model::Plant(plants::look(plant)),
-            BlockId::Krummholz(wood, tip) => Model::Plant(plants::krummholz_look(wood, tip)),
+            BlockId::Krummholz(wood, tip) | BlockId::SnowyKrummholz(wood, tip) => {
+                Model::Plant(plants::krummholz_look(wood, tip))
+            }
+            BlockId::SnowLayers(layers) => {
+                Model::Boxes(&SNOW_LAYERS[usize::from(layers.clamp(1, MAX_SNOW_LAYERS)) - 1])
+            }
             BlockId::TallPlant(plant, half) => Model::Plant(plants::tall_look(plant, half)),
             BlockId::Crop(crop, half) => Model::Crop(plants::crop_looks(crop, half)),
             BlockId::BerryBush(bush, stage) => Model::Seasonal {
@@ -489,6 +617,65 @@ impl BlockId {
         Some(LiquidState { liquid, level })
     }
 
+    /// Whether it's something the weather lays over other blocks, which may have one buried
+    /// in it.
+    pub fn is_weather_cover(self) -> bool {
+        matches!(self, BlockId::SnowLayers(_) | BlockId::FrozenWater)
+    }
+
+    /// Whether it's grass, which looks different with snow on it.
+    pub fn is_grass(self) -> bool {
+        match self {
+            BlockId::Soil(block, _) => block.is_grassy(),
+            BlockId::PeatGrass | BlockId::Kaolin(Kaolin::Grass) => true,
+            _ => false,
+        }
+    }
+
+    /// Whether it's snow, lying on whatever is under it.
+    pub fn is_snow(self) -> bool {
+        matches!(
+            self,
+            BlockId::SnowLayers(_) | BlockId::Snow | BlockId::PowderSnow
+        )
+    }
+
+    /// Whether it's ice of any kind.
+    pub fn is_ice(self) -> bool {
+        matches!(self, BlockId::Ice | BlockId::SeaIce | BlockId::FrozenWater)
+    }
+
+    /// Whether falling snow can bury the block in a pile (TFC's `#tfc:can_be_snow_piled`):
+    /// short plants, flowers, wild crops, and what lies loose on the ground.
+    pub fn can_be_snow_piled(self) -> bool {
+        match self {
+            BlockId::TallGrass
+            | BlockId::ShortGrass(..)
+            | BlockId::SmallOre(_)
+            | BlockId::FallenLeaves(..)
+            | BlockId::Stick(_)
+            | BlockId::Pinecone
+            | BlockId::Groundcover(_)
+            | BlockId::Crop(..)
+            | BlockId::Wood(_, WoodPart::Twig)
+            | BlockId::Rock(_, RockForm::Loose(_) | RockForm::MossyLoose(_)) => true,
+            BlockId::Plant(plant) => SNOW_PILED_PLANTS.contains(&plant.name()),
+            BlockId::TallPlant(plant, _) => SNOW_PILED_PLANTS.contains(&plant.name()),
+            BlockId::Creeping(plant, _) => plant.on_land(),
+            _ => false,
+        }
+    }
+
+    /// Whether freezing water can take the block into the ice (TFC's
+    /// `#tfc:can_be_ice_piled`): water plants that reach the surface or float on it.
+    pub fn can_be_ice_piled(self) -> bool {
+        match self {
+            BlockId::Plant(plant) => ICE_PILED_PLANTS.contains(&plant.name()),
+            BlockId::TallPlant(plant, _) => ICE_PILED_PLANTS.contains(&plant.name()),
+            _ => false,
+        }
+    }
+
     /// Whether flowing water and lava carry the block away: plants that can't stand in water.
     /// Anything else that isn't air stops them. (Minecraft's `FlowingFluid.canHoldFluid`:
     /// blocks with nothing to bump into, unless they hold water themselves. Only still water
@@ -504,6 +691,7 @@ impl BlockId {
             }
             BlockId::Creeping(plant, _) => plant.on_land(),
             BlockId::ColumnPlant(..) | BlockId::Vines(_) | BlockId::SaguaroFruit => true,
+            BlockId::SnowLayers(_) => true,
             _ => false,
         }
     }
@@ -514,7 +702,93 @@ impl BlockId {
     /// This is the engine's rule for what *can* be stored, not TFC's list of which
     /// blocks are fluid-loggable: worldgen only waterlogs the ones TFC does.
     pub fn can_hold_fluid(self) -> bool {
-        self.render_layer() == Some(RenderLayer::Cutout) && !matches!(self, BlockId::FlowingLava(_))
+        self.render_layer() == Some(RenderLayer::Cutout)
+            && !matches!(self, BlockId::FlowingLava(_) | BlockId::SnowLayers(_))
+    }
+
+    /// Whether this block can be where it is with `below` under it. What lies or grows on
+    /// the ground (sticks, loose rocks, plants...) needs a solid block there, and a
+    /// floating plant needs water. Everything else can be anywhere: what hangs or clings
+    /// (vines, icicles, the ocean plants on rock) and what stands in columns isn't checked.
+    ///
+    /// * `below`: The block under it.
+    pub fn rests_on(self, below: BlockId) -> bool {
+        let floats = |plant: Plant| matches!(plant.patch().footing, Footing::Floating(_));
+        match self {
+            BlockId::Plant(plant) if floats(plant) => below.is_water(),
+            BlockId::Stick(_)
+            | BlockId::Pinecone
+            | BlockId::Rock(_, RockForm::Loose(_) | RockForm::MossyLoose(_))
+            | BlockId::Wood(_, WoodPart::Twig)
+            | BlockId::FallenLeaves(..)
+            | BlockId::SnowLayers(_)
+            | BlockId::SmallOre(_)
+            | BlockId::Groundcover(_)
+            | BlockId::TallGrass
+            | BlockId::ShortGrass(..)
+            | BlockId::Plant(_)
+            | BlockId::TallPlant(_, Half::Lower)
+            | BlockId::Crop(_, Half::Lower)
+            | BlockId::BerryBush(..)
+            | BlockId::Krummholz(_, false)
+            | BlockId::SnowyKrummholz(_, false)
+            | BlockId::SaguaroFruit => below.is_opaque() && below.liquid().is_none(),
+            // A tall plant's upper half needs its lower one.
+            BlockId::TallPlant(plant, Half::Upper) => {
+                below == BlockId::TallPlant(plant, Half::Lower)
+            }
+            BlockId::Crop(crop, Half::Upper) => below == BlockId::Crop(crop, Half::Lower),
+            _ => true,
+        }
+    }
+
+    /// What this block becomes when one more of `held` is put on it: a loose rock gets
+    /// another stone, up to three (TFC's `LooseRockBlock`), and a drift of fallen leaves
+    /// gets a layer deeper, the eighth making a block of leaves (`FallenLeavesBlock`).
+    /// `None` if the two don't pile up, or the pile is full.
+    ///
+    /// * `held`: The item being put down.
+    pub fn piled_with(self, held: BlockId) -> Option<BlockId> {
+        let more = |pebbles| match pebbles {
+            Pebbles::One => Some(Pebbles::Two),
+            Pebbles::Two => Some(Pebbles::Three),
+            Pebbles::Three => None,
+        };
+        match (self, held) {
+            (BlockId::Rock(rock, RockForm::Loose(n)), BlockId::Rock(other, RockForm::Loose(_)))
+                if rock == other =>
+            {
+                Some(BlockId::Rock(rock, RockForm::Loose(more(n)?)))
+            }
+            (
+                BlockId::Rock(rock, RockForm::MossyLoose(n)),
+                BlockId::Rock(other, RockForm::MossyLoose(_)),
+            ) if rock == other => Some(BlockId::Rock(rock, RockForm::MossyLoose(more(n)?))),
+            (BlockId::FallenLeaves(wood, layers), BlockId::FallenLeaves(other, _))
+                if wood == other =>
+            {
+                // `Layers` counts from 1, so this is the next one up, if there is one.
+                Some(match Layers::ALL.get(layers as usize) {
+                    Some(&deeper) => BlockId::FallenLeaves(wood, deeper),
+                    None => BlockId::Wood(wood, WoodPart::Leaves),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// The block to hold for this one: a pile's item is a single stone or layer.
+    pub fn as_item(self) -> BlockId {
+        match self {
+            BlockId::Rock(rock, RockForm::Loose(_)) => {
+                BlockId::Rock(rock, RockForm::Loose(Pebbles::One))
+            }
+            BlockId::Rock(rock, RockForm::MossyLoose(_)) => {
+                BlockId::Rock(rock, RockForm::MossyLoose(Pebbles::One))
+            }
+            BlockId::FallenLeaves(wood, _) => BlockId::FallenLeaves(wood, Layers::One),
+            other => other,
+        }
     }
 
     /// Whether it's leaves, of any wood.
@@ -592,7 +866,7 @@ impl BlockId {
     /// Every block that isn't a rock, in declaration order (water in each of its kinds,
     /// calcite and icicles in both their shapes).
     #[cfg(test)]
-    pub const SIMPLE: [BlockId; 49] = [
+    pub const SIMPLE: [BlockId; 50] = [
         BlockId::Air,
         BlockId::Stone,
         BlockId::Lamp,
@@ -608,6 +882,7 @@ impl BlockId {
         BlockId::Obsidian,
         BlockId::Snow,
         BlockId::Ice,
+        BlockId::FrozenWater,
         BlockId::SeaIce,
         BlockId::YellowSand,
         BlockId::RedSand,
@@ -678,7 +953,13 @@ impl BlockId {
         });
         let krummholz = plants::table::KRUMMHOLZ_WOODS
             .into_iter()
-            .flat_map(|wood| [false, true].map(|tip| BlockId::Krummholz(wood, tip)));
+            .flat_map(|wood| [false, true].map(|tip| BlockId::Krummholz(wood, tip)))
+            .chain(
+                plants::table::KRUMMHOLZ_WOODS
+                    .into_iter()
+                    .flat_map(|wood| [false, true].map(|tip| BlockId::SnowyKrummholz(wood, tip))),
+            )
+            .chain((1..=MAX_SNOW_LAYERS).map(BlockId::SnowLayers));
         let sticks = StickShape::ALL.into_iter().map(BlockId::Stick);
         let grasses = GrassSpecies::ALL.into_iter().flat_map(|s| {
             GrassHeight::ALL
@@ -806,17 +1087,17 @@ mod tests {
         use BlockId::*;
         match b {
             FlowingWater(..) | FlowingLava(_) => {}
-            Air | Stone | Lamp | Lava | Obsidian | Sand | Gravel | Snow | Ice | SeaIce
-            | YellowSand | RedSand | BrownSand | WhiteSand | PinkSand | BlackSand | GreenSand
-            | YellowSandstone | RedSandstone | BrownSandstone | WhiteSandstone | PinkSandstone
-            | BlackSandstone | GreenSandstone | DryMud | SaltedEarth | Peat | PeatGrass
-            | PowderSnow | TallGrass | BituminousCoal | Lignite | Pinecone | TreeRoots
-            | HydrothermalVent => {}
+            Air | Stone | Lamp | Lava | Obsidian | Sand | Gravel | Snow | Ice | FrozenWater
+            | SeaIce | YellowSand | RedSand | BrownSand | WhiteSand | PinkSand | BlackSand
+            | GreenSand | YellowSandstone | RedSandstone | BrownSandstone | WhiteSandstone
+            | PinkSandstone | BlackSandstone | GreenSandstone | DryMud | SaltedEarth | Peat
+            | PeatGrass | PowderSnow | TallGrass | BituminousCoal | Lignite | Pinecone
+            | TreeRoots | HydrothermalVent => {}
             Water(_) | Calcite(_) | Icicle(_) | Kaolin(_) => {}
             Rock(..) | Wood(..) | FallenLeaves(..) | Stick(_) | ShortGrass(..) | Plant(_)
             | TallPlant(..) | Crop(..) | SmallOre(_) | Soil(..) | Kelp(..) | Groundcover(_) => {}
             BerryBush(..) | Cane(..) | FruitBranch(..) | FruitLeaves(_) | Banana(_) => {}
-            Krummholz(..) | ColumnPlant(..) => {}
+            Krummholz(..) | SnowyKrummholz(..) | ColumnPlant(..) | SnowLayers(_) => {}
             Creeping(..) | Rotatable(..) | GiantKelp(_) | GiantKelpFlower(..) => {}
             Vines(_) | Saguaro(_) | SaguaroFruit | Bamboo(..) => {}
             CoralBlock(_) | Coral(..) => {}
@@ -856,7 +1137,9 @@ mod tests {
         let rocks = Rock::ALL.len() * RockForm::all().count();
         let woods = Wood::ALL.len() * BlockId::WOOD_PARTS.len();
         let fallen = Wood::ALL.len() * Layers::ALL.len();
-        let krummholz = plants::table::KRUMMHOLZ_WOODS.len() * 2;
+        // Bare and snowy.
+        let krummholz = plants::table::KRUMMHOLZ_WOODS.len() * 4;
+        let snow = usize::from(MAX_SNOW_LAYERS);
         let sticks = StickShape::ALL.len();
         let grasses = GrassSpecies::ALL.len() * GrassHeight::ALL.len();
         let plants = Plant::ALL.len();
@@ -889,6 +1172,7 @@ mod tests {
                 + woods
                 + fallen
                 + krummholz
+                + snow
                 + sticks
                 + grasses
                 + plants
@@ -1239,7 +1523,10 @@ mod tests {
         for block in BlockId::all() {
             assert_eq!(
                 block.can_hold_fluid(),
-                block.render_layer() == Some(RenderLayer::Cutout) && block.liquid().is_none(),
+                block.render_layer() == Some(RenderLayer::Cutout)
+                    && block.liquid().is_none()
+                    // Snow fills its cell from the bottom: nothing shares it.
+                    && !matches!(block, BlockId::SnowLayers(_)),
                 "{block:?}"
             );
         }
@@ -1249,6 +1536,50 @@ mod tests {
             !BlockId::Water(Fluid::Fresh).can_hold_fluid(),
             "water is the fluid, not a block holding one"
         );
+    }
+
+    #[test]
+    fn what_lies_on_the_ground_needs_ground_under_it() {
+        let stick = BlockId::Stick(StickShape::ALL[0]);
+        assert!(stick.rests_on(BlockId::Stone));
+        for below in [
+            BlockId::Air,
+            BlockId::Water(Fluid::Fresh),
+            BlockId::Lava,
+            stick,
+        ] {
+            assert!(!stick.rests_on(below), "{below:?}");
+        }
+        assert!(BlockId::Stone.rests_on(BlockId::Air));
+        let lily = BlockId::Plant(Plant::Duckweed);
+        assert!(lily.rests_on(BlockId::Water(Fluid::Fresh)));
+        assert!(!lily.rests_on(BlockId::Stone));
+    }
+
+    #[test]
+    fn rocks_pile_to_three_and_leaves_into_a_block() {
+        let rock = |n| BlockId::Rock(Rock::Granite, RockForm::Loose(n));
+        let one = rock(Pebbles::One);
+        assert_eq!(one.piled_with(one), Some(rock(Pebbles::Two)));
+        assert_eq!(
+            rock(Pebbles::Two).piled_with(one),
+            Some(rock(Pebbles::Three))
+        );
+        assert_eq!(rock(Pebbles::Three).piled_with(one), None);
+        let basalt = BlockId::Rock(Rock::Basalt, RockForm::Loose(Pebbles::One));
+        assert_eq!(one.piled_with(basalt), None, "another rock");
+
+        let leaves = |n| BlockId::FallenLeaves(Wood::Oak, n);
+        let one = leaves(Layers::One);
+        assert_eq!(
+            leaves(Layers::Six).piled_with(one),
+            Some(leaves(Layers::Seven))
+        );
+        assert_eq!(
+            leaves(Layers::Seven).piled_with(one),
+            Some(BlockId::Wood(Wood::Oak, WoodPart::Leaves))
+        );
+        assert_eq!(leaves(Layers::Seven).as_item(), one);
     }
 
     #[test]

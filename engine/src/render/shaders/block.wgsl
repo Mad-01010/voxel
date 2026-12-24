@@ -50,6 +50,9 @@ const FLAG_WATER_SHIFT: u32 = 24u;
 const WATER_STILL: u32 = 1u;
 const WATER_FLOWING: u32 = 2u;
 const WATER_LAVA: u32 = 3u;
+// A face of spring water (appearance.rs), and its colour: TFC's 0x4ECBD7, in linear light.
+const FLAG_SPRING: u32 = 67108864u;
+const SPRING_TINT: vec3<f32> = vec3<f32>(0.0762, 0.5972, 0.6795);
 // Each water animation's frames, as layers in a row from the one the face names
 // (the strips in assets/textures/water; texture.rs's WATER_FRAMES). How long each shows
 // is from their .mcmeta: still water 2 ticks, flowing water 1 tick.
@@ -415,7 +418,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // The block this fragment belongs to: half a block back from the face, inside it.
     let block = vec3<i32>(floor(in.world_position - 0.5 * face_normal(face)));
     var tint: vec3<f32>;
-    if ((in.flags >> FLAG_WATER_SHIFT) & 3u) != 0u {
+    if (in.flags & FLAG_SPRING) != 0u {
+        tint = SPRING_TINT;
+    } else if ((in.flags >> FLAG_WATER_SHIFT) & 3u) != 0u {
         // TFC tints water (Minecraft's grey textures) from its own map.
         // At sea level, however high the water is.
         tint = climate_colour(

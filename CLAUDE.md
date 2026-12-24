@@ -21,7 +21,8 @@ generator that ports TerraFirmaCraft's worldgen as faithfully as possible
   the SIL OFL are fine). MIT and CC BY-SA 4.0 assets are fine too, kept separate
   with their credits. Asset credits live beside the files (the water textures:
   `engine/assets/textures/water/CREDITS.md`; the volcanoes':
-  `engine/assets/textures/CREDITS.md`; rain and snow: `engine/assets/textures/weather/CREDITS.md`).
+  `engine/assets/textures/CREDITS.md`; rain and snow: `engine/assets/textures/weather/CREDITS.md`; particles:
+  `engine/assets/textures/particle/CREDITS.md`).
 - Hardware: desktop has a GTX 1650 with 4 GB of VRAM, so keep VRAM use low. The laptop
   has no dedicated GPU (needs Vulkan drivers or wgpu's GL fallback).
 
@@ -40,7 +41,8 @@ generator that ports TerraFirmaCraft's worldgen as faithfully as possible
   `engine/src/blocks/plants/table.rs`, `engine/assets/textures/water/water_flow.png`
   and its `.mcmeta` from `engine/gen/water_flow_gen.py`, `engine/assets/textures/tree_roots.png`
   from `engine/gen/tree_roots_gen.py`, `lava.png` and `obsidian.png` beside it from
-  `engine/gen/lava_gen.py` and `obsidian_gen.py`, and `destroy.png` from `destroy_gen.py`) are never edited by hand: change the generator
+  `engine/gen/lava_gen.py` and `obsidian_gen.py`, and `destroy.png` from `destroy_gen.py`, and `particle/bubble.png`, `drop.png`, `smoke_*.png` from
+  `particle_gen.py`) are never edited by hand: change the generator
   in `worldgen/gen/` (or `engine/gen/`) and rerun it.
 - Assets are embedded with paths from the crate root:
   `include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/..."))`.
@@ -58,7 +60,7 @@ voxel/
 │   │                       macro_rules! is only visible below its definition), then
 │   │                       private `mod` declarations and `run()`
 │   ├── platform/           winit app/event loop, input, timing, frame stats
-│   ├── render/             wgpu renderer, sky/outline/precipitation/ui/text renderers, vertex format,
+│   ├── render/             wgpu renderer, sky/outline/precipitation/particle/ui/text renderers, vertex format,
 │   │                       textures + mipmaps, frustum, depth, shaders/*.wgsl
 │   ├── meshing/            mesh scheduler (worker threads), mesher, mesh, mesh_input, AO
 │   ├── blocks/             BlockId (mod.rs), liquid.rs (water and lava as what flows), box
@@ -71,9 +73,9 @@ voxel/
 │   │                       chunks on disk), terrain.rs, flow.rs (how
 │   │                       water and lava flow)
 │   ├── game/               Game: camera, hotbar, break/place (breaking.rs: hold to break), time, frame snapshot,
-│   │                       F3 debug text (debug.rs: pure formatting, tested), weather.rs (rain round
+│   │                       F3 debug text (debug.rs: pure formatting, tested), particles/, weather.rs (rain round
 │   │                       the camera), save.rs (`world.json`)
-│   └── ui/                 hotbar icons, selection outline
+│   └── ui/                 the HUD's layout, the outline's and cracks' geometry
 └── worldgen/
     ├── build.rs            fingerprints the source and assets (`worldgen::FINGERPRINT`)
     ├── gen/                Python generators (stdlib only): trees_gen.py, plants_gen.py
@@ -127,7 +129,7 @@ voxel/
   the niche optimisation.
 - **Rendering:** packed 28-byte vertices (see `render/vertex.rs`), meshes per 16-cubed
   section (only those the camera might see: see **Cave culling**), one shared quad index
-  buffer, a texture array of 16x16 layers (1337 layers, so the device asks for the
+  buffer, a texture array of 16x16 layers (1338 layers, so the device asks for the
   adapter's `max_texture_array_layers`), TFC colour maps sampled in the shader by
   per-vertex climate. The time of year comes from the game's `Calendar` (see
   **Calendar**): the shader colours leaves by it (`FrameSnapshot::time_of_year`), and
@@ -469,8 +471,10 @@ Done recently:
   (`lakes::fillable`: not solid, not leaves, no water) within the chunk and 14 round
   it; at least 20 blocks, no leak, and they become fresh water (`Condition::Lake`) and
   the grass under them bare (`SoilChange::Bare`: grass, clay grass, peat grass). Own rng
-  (`lake_rng`). Departures: past the chunk edge the fill sees only the terrain's shape
-  (no caves, no trees); lakes get no water plants (decoration is worked out from the
+  (`lake_rng`). A lake that holds by the neighbours' shape and reaches its chunk's edge is filled again
+  against their real terrain (`Ground::real_block`, which generates their protos): carvers
+  don't lower the height, and lakes used to stand on open water with sheer sides along chunk
+  borders. Departures: no neighbouring trees are seen; lakes get no water plants (decoration is worked out from the
   terrain before any feature). TFC's `underground_flood_fill_lake` is in no biome's
   list, so it's left out. Rare: 3 in seed 42's 40x40 chunks round the origin, ~200
   blocks each; one at chunk (10, 6), around (160, 55, 101).
@@ -1051,11 +1055,101 @@ Done recently:
   block changing heals the cracks; a 0.25 s delay after a break unless freshly clicked;
   `Game::break_armed` stops holding on from the click that grabbed the mouse from starting).
   Cracks: `FrameSnapshot::crack` (`Crack { cell, stage }`, 10 stages), `render/crack.rs` +
-  `shaders/crack.wgsl` draw a box a hair bigger than the block, alpha-blended, from
-  `ui/crack.rs`'s geometry; the pictures are ours (`engine/gen/destroy_gen.py` ->
+  `shaders/crack.wgsl` draw them on the block's own faces (see **Outline and cracks**),
+  alpha-blended, from `ui/crack.rs`'s geometry; the pictures are ours (`engine/gen/destroy_gen.py` ->
   `textures/destroy.png`, a 16x160 strip: Minecraft's `destroy_stage_*` aren't open source).
-  Departures: the whole box is cracked, whatever the block's shape; no sound, particles or
-  tool damage; no "right tool" rule beyond the speeds.
+  Departures: no sound or tool damage; no "right tool" rule beyond the speeds.
+
+- **Snow, ice and icicles** done (`engine/src/world/weathering.rs`, TFC **1.20's**
+  `EnvironmentHelpers.tickChunk` and the random ticks of its snow, ice and icicles; 1.21 only
+  lays one layer of snow, 1.20 piles up to 7). Pure over a `Cells` trait; `World::tick_weather`
+  runs it 20 times a second on chunks within 8 of the player, 3 ms budget. Blocks
+  `SnowLayers(1..=7)` (engine-only; worldgen's `Snow` is still the full block), `FrozenWater`
+  (the weather's ice: worldgen's `Ice` never thaws) and `SnowyKrummholz`. What a pile or ice
+  covered (plant, its water, what was above) is in `Chunk::buried`, a sparse list like
+  `waterlogged`; `set` drops it except snow to snow. Saves are version 2 (buried after the
+  waking cells; version 1 still loads). `World::remove_block` takes snow off a layer at a time.
+  Grass under snow shows `grass_snowy_side.png` (`SNOWY_GRASS` in `Part::texture`; duff
+  doesn't). Departures: no catch-up for weather that fell while a chunk was out of reach (1.21
+  has one for its single layer); icicles
+  don't fall when their support is broken. `weather_cost` (ignored test) measures it.
+- **No hot springs under lakes**: a hot spring's pool cell with fresh water over it becomes
+  fresh water once everything's placed (`features::drown_pools`; a departure, the user's).
+- **Spring water** is tinted TFC's `0x4ECBD7` (`FLAG_SPRING`, vertex flag bit 26).
+
+- **Particles** done (`engine/src/game/particles/`: `mod.rs` moves them a game tick at a time,
+  Minecraft's `Particle`; `kinds.rs` how each starts, from TFC's particle classes; `spawn.rs`
+  Minecraft's `animateTick` sampling, 667 spots within 16 and within 32 a tick, with TFC's
+  blocks' rules). Falling leaves (autumn or wind), blossom off flowering fruit trees, snow
+  shaken off leaves, leaves knocked loose, wind streaks, steam and bubbles on spring water,
+  river foam, vent smoke, lava sparks, drips (ceilings under water and lava, icicles, rain
+  through leaves), butterflies and moths by flowers, and bits off a block being broken. See-only:
+  nothing saves them, at most 4096, ~0.07 ms a tick. `render/particles.rs`: one instanced draw of
+  camera-facing squares; `particles.wgsl` is compiled **after `block.wgsl`** so a leaf takes
+  its tree's colour from the same functions (changes to those affect both). Wind is new
+  (`Weather::wind`, TFC's `getWind` without the sea's prevailing winds). Departures:
+  butterflies by the clock's hour; lava sparks, drips and break bits are ours (Minecraft's
+  aren't open source), as are the bubble, drop and smoke pictures; no bubble pop; particles
+  stop only at opaque blocks; rain doesn't slant with the wind.
+
+- **Frame unlock**: F4 switches vsync (`Fifo`) off and on (`AutoNoVsync`); F3 says which. The
+  view still only moves 60 times a second (the fixed step), however many frames are drawn.
+
+- **Outline and cracks** follow the block's mesh. `mesher::block_shape` runs the mesher's own
+  per-block code (`push_block`) on the block alone (`ChunkStore::lone_input`) and gives its
+  faces as `ShapeQuad`s (`World::shape`, in `FrameSnapshot`), so a new model needs nothing
+  here. The outline (`ui/outline.rs`) is each face's edges, drawn in to the visible pixels of
+  its texture (`TextureData::opaque_bounds`); the cracks lie on the faces, laid over the cell,
+  and skip the texture's see-through pixels. Both are drawn as if a touch nearer (in their
+  shaders) rather than made bigger. The raycast still targets the whole cell.
+
+- **Items, drops and gamemodes** done (`engine/src/game/items/`; an item is a `BlockId`).
+  `Hotbar`: nine `ItemStack`s of up to 64; a new game starts with nothing. Survival: breaking
+  drops items, placing uses them up. **Creative** (G, saved): no drops, stacks don't run out,
+  middle click picks the block looked at. Breaking still takes its time in creative. Q throws
+  one of the selected stack, left Ctrl+Q all of it. `drops.rs`: JSON rules, first match wins,
+  a block no rule matches drops itself; the built-in ones (`engine/assets/drops.json`) follow
+  TFC's `loot_table/blocks` for a bare hand (so plants give nothing), and a player's own
+  `voxel/drops.json` (beside `world/`, read at start) goes in front. Format in the module
+  doc. Blocks are named by `blocks/name.rs` (`Rock/Granite/Raw`, from how `BlockId`
+  serialises; F3 shows it), so renaming a variant breaks drop tables as it does saves.
+  `dropped.rs`: items fall, float, merge, are picked up and go after five minutes, at 20 Hz;
+  saved in `world.json`. Drawn by `render/items.rs` + `items.wgsl` (compiled after
+  `block.wgsl`, using its fragment shader): `mesher::item_mesh` shrinks the block's own
+  mesh. **Hotbar icons** are the same meshes (`items::hotbar_icons`): cubes and models seen from
+  a corner, plants (`mesher::is_flat`) straight on, small models blown up to fill the slot,
+  drawn by a second `ItemRenderer` with a pixel camera in a pass of their own (depth cleared),
+  stack numbers over them. The item pipeline's layout must have the chunk origin's group 1,
+  even unused: left empty (`None`), items drawn after the chunks didn't show. Departures: no items TFC has that
+  aren't blocks (clay balls, flint, seeds, food, saplings), so clay gives the clay block;
+  blocks washed away by water or left without support drop nothing.
+
+- **Under water and lava**: `World::submerged_in` says whether the eye is below the drawn
+  surface of its cell; the game then sends a close, coloured fog (`underwater_fog`,
+  `FogSnapshot::submerged`), dimmed by the light at the eye, and the renderer draws no
+  sky. Values are ours. Still water's surface is drawn under solid blocks too (it sits
+  2/16 below them). Caves wake the water beside and above their air, not only their own
+  (`fill::wake_cave_fluids`): lake water cut into from below used to stand round pockets of
+  air. Saved chunks keep their old list of waking water.
+
+- **What needs ground** (`BlockId::rests_on`): sticks, pinecones, twigs, loose rocks, small
+  ore, groundcover, fallen leaves, snow layers and ground plants can only be placed over a
+  solid block (floating plants: over water), and break (dropping, in survival) when the
+  player takes that block away. Not checked: hanging, clinging and column plants.
+
+- **Piles** (`BlockId::piled_with`, TFC's `LooseRockBlock` and `FallenLeavesBlock`): using a
+  loose rock or fallen leaves on the same kind adds to it (three stones; seven layers, the
+  eighth a leaf block). What flowing water or a thaw leaves with nothing to rest on goes,
+  dropping nothing (`flow::drop_unsupported`). Loose things and plants put into still fresh
+  or salt water stand in it. A dry spike, stick or rock that water has flowed round keeps a
+  dry cell, as in Minecraft.
+
+- **Tooltip** (`Game::tooltip`, `ui/tooltip.rs`): a box at the top for the block looked at:
+  its 3D icon, name (`blocks/display.rs`, worked out from the file name), a tick or cross
+  for whether the drop table can give anything (`DropTable::gives`), and a small icon of
+  the tool in hand only if the block needs one and it qualifies (`items::needed_tool`,
+  `None` until there are tools). The name is `TextRenderer`'s one `Label`. There
+  are no tools yet, so the answer doesn't depend on what's held.
 
 ## Worldgen still to do
 
@@ -1070,6 +1164,8 @@ cobwebs and hanging roots. (`underground_flood_fill_lake` is in no biome's list:
 - Load times: with chunks cached, what's left is lighting and meshing on the workers (about 9.6 s to
   everything lit and meshed). Raising the insert, generation or light limits in `world/mod.rs` was
   tried and doesn't help.
-- Offered, not asked for: snow lying and water freezing (TFC's `WeatherHelpers.onTickChunk`).
+- Offered, not asked for: catching up on snow for chunks just coming into reach (TFC 1.21's
+  `tickCatchUp`).
+- Particles haven't been looked at in the running game yet, nor the snow or ice.
 
 Ore indicators under water are placed waterlogged, as in TFC.

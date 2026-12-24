@@ -4,6 +4,7 @@
 //! Pure formatting: no world, no wgpu. Must not depend on the renderer, which only
 //! ever sees the finished strings.
 
+use crate::{blocks::name::block_name, game::items::GameMode};
 use std::f32::consts::{FRAC_PI_2, TAU};
 
 use worldgen::{surface::ColumnClimate, trees::forest::ForestType};
@@ -47,6 +48,8 @@ pub struct DebugInfo {
     /// The targeted block, if any: what it is, where, and the face looked at (the
     /// unit step out of it towards the camera).
     pub target: Option<Target>,
+    /// Survival or creative.
+    pub mode: GameMode,
 }
 
 /// The block the player is looking at, for the debug screen.
@@ -128,8 +131,11 @@ pub fn lines(info: &DebugInfo) -> Vec<String> {
         "voxel (F3 to hide)".to_string(),
         match info.frame {
             Some(f) => format!(
-                "{:.0} fps  avg {:.1} ms  worst {:.1} ms",
-                f.fps, f.avg_ms, f.worst_ms
+                "{:.0} fps  avg {:.1} ms  worst {:.1} ms  (vsync {}, F4)",
+                f.fps,
+                f.avg_ms,
+                f.worst_ms,
+                if info.gpu.unlocked { "off" } else { "on" }
             ),
             None => "fps: measuring...".to_string(),
         },
@@ -183,8 +189,8 @@ pub fn lines(info: &DebugInfo) -> Vec<String> {
     lines.push(String::new());
     lines.push(match &info.target {
         Some(t) => format!(
-            "Looking at: {:?} at {} {} {} (face {})",
-            t.block,
+            "Looking at: {} at {} {} {} (face {})",
+            block_name(t.block),
             t.pos[0],
             t.pos[1],
             t.pos[2],
@@ -192,6 +198,7 @@ pub fn lines(info: &DebugInfo) -> Vec<String> {
         ),
         None => "Looking at: nothing in reach".to_string(),
     });
+    lines.push(format!("Mode: {:?} (G)", info.mode));
     lines
 }
 
@@ -233,6 +240,7 @@ mod tests {
             forest: ForestType::Grassland,
             date: Calendar::new(60).date(),
             target: None,
+            mode: GameMode::Survival,
         }
     }
 
@@ -332,7 +340,10 @@ mod tests {
             normal: [0, 1, 0],
         });
         let lines = lines(&i);
-        assert_eq!(line(&lines, "60 fps"), "60 fps  avg 16.8 ms  worst 40.0 ms");
+        assert_eq!(
+            line(&lines, "60 fps"),
+            "60 fps  avg 16.8 ms  worst 40.0 ms  (vsync on, F4)"
+        );
         assert_eq!(
             line(&lines, "Looking at:"),
             "Looking at: Stone at 1 2 3 (face +Y)"

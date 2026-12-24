@@ -47,7 +47,7 @@ use worldgen::fluid::Fluid;
 
 use crate::{
     blocks::BlockId,
-    world::chunk::{CHUNK_X, CHUNK_Y, CHUNK_Z, ChunkChanges, ChunkPos},
+    world::chunk::{Buried, CHUNK_X, CHUNK_Y, CHUNK_Z, ChunkChanges, ChunkPos},
 };
 
 /// Chunks along a region's side.
@@ -55,7 +55,11 @@ const REGION_CHUNKS: i32 = 32;
 /// The first bytes of every region file.
 const MAGIC: &[u8; 4] = b"VOXR";
 /// The layout of a region file. Put it up by one when that changes.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
+/// The layout before snow and ice buried things: the same, without them. Still read.
+const VERSION_WITHOUT_BURIED: u32 = 1;
+/// The number written for "nothing above" a buried block.
+const NO_NAME: u16 = u16::MAX;
 
 /// A region's position, in regions: `(x, z)`.
 type RegionPos = (i32, i32);
@@ -249,6 +253,20 @@ fn encode(chunks: &RegionChunks) -> Vec<u8> {
         for index in &changes.waking {
             body.extend(index.to_le_bytes());
         }
+        put(&mut body, changes.buried.len());
+        for &(index, buried) in &changes.buried {
+            let mut number = |block, held| {
+                *numbers.entry((block, held)).or_insert_with(|| {
+                    names.push(Named(block, held));
+                    u16::try_from(names.len() - 1).expect("far fewer kinds of block than that")
+                })
+            };
+            let under = number(buried.block, buried.fluid);
+            let above = buried.above.map_or(NO_NAME, |block| number(block, None));
+            body.extend(index.to_le_bytes());
+            body.extend(under.to_le_bytes());
+            body.extend(above.to_le_bytes());
+        }
     }
 
     let names = serde_json::to_vec(&names).expect("blocks are plain data");
@@ -306,7 +324,7 @@ fn decode(bytes: &[u8]) -> Result<RegionChunks, String> {
         return Err("it isn't a region file".into());
     }
     let version = file.number()?;
-    if version != VERSION {
+    if version != VERSION && version != VERSION_WITHOUT_BURIED {
         return Err(format!("it's version {version}, not {VERSION}"));
     }
     let length = file.number()? as usize;
@@ -338,6 +356,33 @@ fn decode(bytes: &[u8]) -> Result<RegionChunks, String> {
         }
         for _ in 0..file.number()? {
             changes.waking.push(file.cell()?);
+        }
+        let buried = if version == VERSION_WITHOUT_BURIED {
+            0
+        } else {
+            file.number()?
+        };
+        for _ in 0..buried {
+            let index = file.cell()?;
+            let under = u16::from_le_bytes(file.array()?);
+            let above = u16::from_le_bytes(file.array()?);
+            let under = names.get(usize::from(under)).ok_or("a cell has no name")?;
+            let above = if above == NO_NAME {
+                None
+            } else {
+                *names.get(usize::from(above)).ok_or("a cell has no name")?
+            };
+            if let &Some(Named(block, fluid)) = under {
+                let above = above.map(|Named(block, _)| block);
+                changes.buried.push((
+                    index,
+                    Buried {
+                        block,
+                        fluid,
+                        above,
+                    },
+                ));
+            }
         }
         chunks.insert([x, 0, z], Arc::new(changes));
     }
@@ -443,6 +488,14 @@ pub mod tests {
         }
     }
 
+    fn under(block: BlockId, fluid: Option<Fluid>, above: Option<BlockId>) -> Buried {
+        Buried {
+            block,
+            fluid,
+            above,
+        }
+    }
+
     fn changes() -> ChunkChanges {
         ChunkChanges {
             cells: vec![
@@ -450,8 +503,21 @@ pub mod tests {
                 (7, BlockId::Rock(Rock::Granite, RockForm::Raw), None),
                 (8, BlockId::Soil(SoilBlock::Grass, Soil::Alfisol), None),
                 (9, BlockId::FlowingWater(Fluid::Salt, 3), None),
+                (10, BlockId::SnowLayers(3), None),
+                (11, BlockId::FrozenWater, None),
                 (4000, BlockId::Plant(Plant::ALL[3]), Some(Fluid::Fresh)),
                 (98_303, BlockId::Air, None),
+            ],
+            buried: vec![
+                (10, under(BlockId::TallGrass, None, None)),
+                (
+                    11,
+                    under(
+                        BlockId::Water(Fluid::Fresh),
+                        None,
+                        Some(BlockId::Plant(Plant::ALL[3])),
+                    ),
+                ),
             ],
             waking: vec![9, 77],
         }
@@ -477,6 +543,19 @@ pub mod tests {
             assert_eq!(*saves.changes(pos).unwrap(), changes());
         }
         assert!(saves.changes([1, 0, 0]).is_none());
+    }
+
+    #[test]
+    fn a_save_from_before_snow_still_loads() {
+        let old = ChunkChanges {
+            buried: Vec::new(),
+            ..changes()
+        };
+        let mut file = encode(&HashMap::from([([0, 0, 0], Arc::new(old.clone()))]));
+        // Version 1 stopped after the waking cells: no count of buried ones.
+        file[4..8].copy_from_slice(&VERSION_WITHOUT_BURIED.to_le_bytes());
+        file.truncate(file.len() - 4);
+        assert_eq!(*decode(&file).unwrap()[&[0, 0, 0]], old);
     }
 
     #[test]

@@ -5,13 +5,16 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::world::{calendar::Calendar, save::read_or_put_aside};
+use crate::{
+    game::items::{GameMode, Hotbar, dropped::DroppedItem},
+    world::{calendar::Calendar, save::read_or_put_aside},
+};
 
 /// The file's name.
 pub const FILE: &str = "world.json";
 
 /// The contents of `world.json`.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SavedGame {
     /// The world seed.
     pub seed: u32,
@@ -25,6 +28,15 @@ pub struct SavedGame {
     pub pitch: f32,
     /// The hotbar slot selected, 0 to 8.
     pub selected: usize,
+    /// Survival or creative. Games saved before there were items have none of these three.
+    #[serde(default)]
+    pub mode: GameMode,
+    /// What the player carries.
+    #[serde(default)]
+    pub hotbar: Hotbar,
+    /// The items lying about.
+    #[serde(default)]
+    pub items: Vec<DroppedItem>,
 }
 
 impl SavedGame {
@@ -39,8 +51,8 @@ impl SavedGame {
     }
 
     /// The file's bytes: readable JSON, a field a line.
-    pub fn to_bytes(self) -> Vec<u8> {
-        serde_json::to_vec_pretty(&self).expect("a saved game is plain data")
+    pub fn to_bytes(&self) -> Vec<u8> {
+        serde_json::to_vec_pretty(self).expect("a saved game is plain data")
     }
 }
 

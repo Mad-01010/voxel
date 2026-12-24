@@ -11,9 +11,10 @@
 //! with a rim all round holds one.
 //!
 //! The fill reads the ground through [`Ground`]: in the chunk itself its blocks, past its
-//! edge only the terrain's shape (solid up to the surface, water to the sea). So a cave
-//! that opens in a neighbouring chunk isn't seen, where TFC would pour the lake into it
-//! (or give up, if it led out of the box); nor are the trees the forests have just
+//! edge first only the terrain's shape (solid up to the surface, water to the sea), then,
+//! for a lake that holds by that and leans on its neighbours, their real blocks
+//! ([`Ground::real_block`]). The shape alone isn't enough: carvers take ground away without
+//! lowering the height. Neither sees the trees the forests have just
 //! placed, whose logs and leaves TFC's water goes round. At apply time each block is
 //! filled only if it's still open and dry ([`Condition::Lake`]).
 //!
@@ -224,33 +225,31 @@ pub fn fill_hollow(
     while ground.block(x, at, z) == Some(TerrainBlock::Air) && at > LOWEST_START {
         at -= 1;
     }
-    let mut filled = HashSet::new();
-    let mut start = [x, at + 1, z];
+    let start = [x, at + 1, z];
     let replaces_water = filling.replaces_water;
-    if !flood_layer(
-        ground,
-        (chunk_x, chunk_z),
-        start,
-        replaces_water,
-        &mut filled,
-    ) {
-        return Vec::new();
-    }
-    if filling.overfill {
-        // Ends at a ceiling, at the brim (where it would run out of the box), or at
-        // something it can't fill.
-        loop {
-            start[1] += 1;
-            if !flood_layer(
-                ground,
-                (chunk_x, chunk_z),
-                start,
-                replaces_water,
-                &mut filled,
-            ) {
-                break;
-            }
-        }
+    let chunk = (chunk_x, chunk_z);
+    let by_shape = |pos| open(ground, pos, replaces_water);
+    let mut filled = flood(&by_shape, chunk, start, filling.overfill);
+    // Past the chunk's edge the shape can lie: a carver there may have taken the bank away,
+    // leaving water with air over it where the height says there's ground, and the lake
+    // would stand on top with a sheer side along the chunk's edge. So a lake that leans on
+    // its neighbours is filled again, against their real blocks.
+    let leans_out = filled.iter().any(|&[x, _, z]| {
+        let inner = |v: i32, c: i32| (16 * c + 1..16 * c + 15).contains(&v);
+        !inner(x, chunk_x) || !inner(z, chunk_z)
+    });
+    if filled.len() >= MIN_BLOCKS && leans_out {
+        let really = |pos: [i32; 3]| {
+            let [x, y, z] = pos;
+            ground.real_block(x, y, z).map_or_else(
+                || by_shape(pos),
+                |(block, fluid)| {
+                    (MIN_Y..MIN_Y + WORLD_HEIGHT as i32).contains(&y)
+                        && fillable(block, fluid, replaces_water)
+                },
+            )
+        };
+        filled = flood(&really, chunk, start, filling.overfill);
     }
     if filled.len() < MIN_BLOCKS {
         return Vec::new();
@@ -283,26 +282,51 @@ pub fn fill_hollow(
     filled
 }
 
+/// The whole fill: the layer from `start` and, if it overfills, layer after layer above.
+///
+/// * `open`: Whether the water can go into a block.
+/// * `chunk`, `start`: As [`flood_layer`]'s.
+/// * `overfill`: As [`Filling::overfill`].
+///
+/// Returns the blocks filled: none if the first layer doesn't hold.
+fn flood(
+    open: &impl Fn([i32; 3]) -> bool,
+    chunk: (i32, i32),
+    mut start: [i32; 3],
+    overfill: bool,
+) -> HashSet<[i32; 3]> {
+    let mut filled = HashSet::new();
+    if flood_layer(open, chunk, start, &mut filled) && overfill {
+        // Ends at a ceiling, at the brim (where it would run out of the box), or at
+        // something it can't fill.
+        loop {
+            start[1] += 1;
+            if !flood_layer(open, chunk, start, &mut filled) {
+                break;
+            }
+        }
+    }
+    filled
+}
+
 /// TFC's `floodFillLayer`: every block reachable from `start` through open blocks
 /// ([`open`]) not filled yet, sideways and down, no higher than `start`.
 ///
-/// * `ground`: The ground.
+/// * `open`: Whether the water can go into a block.
 /// * `(chunk_x, chunk_z)`: The chunk the lake is in: it may reach [`REACH`] past it.
 /// * `start`: Where the water starts.
-/// * `replaces_water`: As in [`fillable`].
 /// * `filled`: What's filled so far. The new blocks are added, if the layer holds.
 ///
 /// Returns whether it holds: not if `start` isn't open or the water would run out of the
 /// box (TFC's other failure, a block of its `cancels_flood_fill_lake` tag, is bamboo, which
 /// there isn't).
 fn flood_layer(
-    ground: &impl Ground,
+    open: &impl Fn([i32; 3]) -> bool,
     (chunk_x, chunk_z): (i32, i32),
     start: [i32; 3],
-    replaces_water: bool,
     filled: &mut HashSet<[i32; 3]>,
 ) -> bool {
-    if !open(ground, start, replaces_water) {
+    if !open(start) {
         return false;
     }
     let (min_x, min_z) = (16 * chunk_x - REACH, 16 * chunk_z - REACH);
@@ -323,7 +347,7 @@ fn flood_layer(
             [x + 1, y, z],
         ];
         for pos in next {
-            if pos[1] > start[1] || filled.contains(&pos) || !open(ground, pos, replaces_water) {
+            if pos[1] > start[1] || filled.contains(&pos) || !open(pos) {
                 continue;
             }
             let inside = (min_x..=max_x).contains(&pos[0]) && (min_z..=max_z).contains(&pos[2]);
@@ -432,6 +456,50 @@ mod tests {
             lake_in(&hollow(1, (6, 11), (6, 10)), &mild()).is_some(),
             "20"
         );
+    }
+
+    /// A chunk whose neighbours' shape says they're banks, though they're really open air.
+    struct Hollowed<'a>(Only<'a>);
+
+    impl Ground for Hollowed<'_> {
+        fn height(&self, x: i32, z: i32) -> i32 {
+            self.0.height(x, z)
+        }
+        fn solid(&self, x: i32, y: i32, z: i32) -> bool {
+            self.block(x, y, z)
+                .map_or(y <= 70, |block| block != TerrainBlock::Air)
+        }
+        fn fluid(&self, x: i32, y: i32, z: i32) -> Option<Fluid> {
+            self.0.fluid(x, y, z)
+        }
+        fn block(&self, x: i32, y: i32, z: i32) -> Option<TerrainBlock> {
+            let inside = (0..16).contains(&x) && (0..16).contains(&z);
+            inside.then(|| self.0.block(x, y, z)).flatten()
+        }
+        fn real_block(&self, x: i32, y: i32, z: i32) -> Option<(TerrainBlock, Option<Fluid>)> {
+            let block = self.block(x, y, z).unwrap_or(TerrainBlock::Air);
+            Some((block, self.fluid(x, y, z)))
+        }
+        fn surface_rock(&self, x: i32, z: i32) -> crate::rock::Rock {
+            self.0.surface_rock(x, z)
+        }
+        fn tide(&self, x: i32, z: i32) -> f64 {
+            self.0.tide(x, z)
+        }
+    }
+
+    #[test]
+    fn a_lake_doesnt_trust_a_neighbours_shape_for_a_bank() {
+        let filled = |chunk: &TerrainChunk| {
+            let mut out = Placements::new(0, 0);
+            let ground = Hollowed(Only(chunk));
+            fill_hollow(&mut out, &ground, (0, 0), [6, 71, 6], Filling::LAKE).len()
+        };
+        // Against the west edge: by its shape the neighbour closes it, but there's nothing
+        // there, so it would drain.
+        assert_eq!(filled(&hollow(2, (0, 10), (4, 10))), 0);
+        // Clear of the edges, its own blocks are all that matter.
+        assert_eq!(filled(&hollow(2, (4, 10), (4, 10))), 36);
     }
 
     #[test]

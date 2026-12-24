@@ -23,7 +23,9 @@ pub mod snapshot;
 pub mod store;
 pub mod terrain;
 pub mod visibility;
+pub mod weathering;
 
+use crate::{meshing::mesher, world::snapshot::ShapeQuad};
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
@@ -31,14 +33,23 @@ use std::{
 };
 
 use worldgen::{
-    fill::ChunkGenerator, fluid::Fluid, surface::ColumnClimate, trees::forest::ForestType,
+    direction::Direction,
+    fill::{ChunkGenerator, MIN_Y},
+    fluid::Fluid,
+    rng::Rng,
+    surface::ColumnClimate,
+    trees::forest::ForestType,
 };
 
 use crate::{
     blocks::BlockId,
+    blocks::liquid::{FULL, Liquid, LiquidState},
+    meshing::mesher::WATER_SURFACE,
     meshing::{MeshJob, MeshScheduler},
     world::cache::ChunkCache,
-    world::chunk::{CHUNK_X, CHUNK_Y, CHUNK_Z, Chunk, ChunkChanges, ChunkPos},
+    world::calendar::Calendar,
+    world::chunk::{Buried, CHUNK_X, CHUNK_Y, CHUNK_Z, Chunk, ChunkChanges, ChunkPos},
+    world::climate::{Precipitation, Weather},
     world::flow::{Cell, FlowQueue},
     world::generation::GenScheduler,
     world::light::LightGrid,
@@ -80,6 +91,8 @@ const LIGHT_BUDGET: std::time::Duration = std::time::Duration::from_millis(3);
 
 /// Main-thread time per game tick for flowing water and lava.
 const FLOW_BUDGET: std::time::Duration = std::time::Duration::from_millis(3);
+/// Main-thread time per game tick for snow, ice and icicles.
+const WEATHER_BUDGET: std::time::Duration = std::time::Duration::from_millis(3);
 /// How many game ticks flowing liquid waits when light is being worked out round it.
 const FLOW_RETRY: u64 = 3;
 /// A chunk's size on each axis, in blocks.
@@ -95,6 +108,17 @@ pub enum EditError {
     Busy,
     /// Water was put into a block that can't hold it (a full block, like stone).
     CantHoldFluid,
+}
+
+/// What a point is under the surface of (see [`World::submerged_in`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Submersion {
+    /// Fresh, salt or river water.
+    Water,
+    /// Hot spring water.
+    SpringWater,
+    /// Lava.
+    Lava,
 }
 
 /// How much work the world has on, for the debug screen.
@@ -118,6 +142,12 @@ pub struct WorldStats {
 
 /// The world: every loaded block, and the machinery that loads, lights and meshes them.
 pub struct World {
+    /// The weather, which lays snow and ice on the chunks near the player.
+    weather: Weather,
+    /// The random numbers the weather's ticks use.
+    weather_rng: Rng,
+    /// Where the last weather tick ran out of time, among the chunks in reach.
+    weather_next: usize,
     /// The chunks, their light, and what needs meshing or lighting.
     store: ChunkStore,
     /// Generates chunks on worker threads. Owns the world generator.
@@ -222,6 +252,9 @@ impl World {
             light_scheduler: LightScheduler::new(),
             mesh_scheduler: MeshScheduler::new(),
             residency: Residency::new(),
+            weather: Weather::new(seed),
+            weather_rng: Rng::new(u64::from(seed)),
+            weather_next: 0,
             plant_season: 0.5,
             flow: FlowQueue::default(),
             held_back: HashMap::new(),
@@ -363,6 +396,20 @@ impl World {
         self.store.fluid(pos)
     }
 
+    /// The faces the block at a position is drawn with, in world space, for the outline and
+    /// the cracks.
+    ///
+    /// * `pos`: The position, in world blocks.
+    ///
+    /// Returns none for air or an unloaded position.
+    pub fn shape(&self, pos: [i32; 3]) -> Vec<ShapeQuad> {
+        let Some((mut input, cell)) = self.store.lone_input(pos) else {
+            return Vec::new();
+        };
+        input.set_time_of_year(self.plant_season);
+        mesher::block_shape(&input, cell)
+    }
+
     /// Whether a position is loaded.
     ///
     /// * `pos`: The position, in world blocks.
@@ -411,11 +458,46 @@ impl World {
         Some(top.map_or(0, |y| y as i32 + 1))
     }
 
+    /// What a point is under the surface of: the water or lava of its cell, if the point
+    /// is below where that's drawn. Water a block holds (a waterlogged plant) counts.
+    ///
+    /// * `point`: The point, in world blocks.
+    pub fn submerged_in(&self, point: [f32; 3]) -> Option<Submersion> {
+        let cell = point.map(|v| v.floor() as i32);
+        let [x, y, z] = cell;
+        let liquid_at = |cell| {
+            let held = || Some(LiquidState::still(Liquid::Water(self.fluid(cell)?)));
+            self.block(cell)?.liquid().or_else(held)
+        };
+        let own = liquid_at(cell)?;
+        // Full if it goes on up (or is still lava, a whole block); else its flat surface.
+        // The slopes of flowing liquid are only approximated by this.
+        let full = own.block() == BlockId::Lava || liquid_at([x, y + 1, z]).is_some();
+        let height = if full {
+            1.0
+        } else {
+            f32::from(own.amount()) / f32::from(FULL) * WATER_SURFACE
+        };
+        (point[1] - (y as f32) < height).then_some(match own.liquid {
+            Liquid::Water(Fluid::Spring) => Submersion::SpringWater,
+            Liquid::Water(_) => Submersion::Water,
+            Liquid::Lava => Submersion::Lava,
+        })
+    }
+
     /// The block light at a position, 0 to 15: none if it isn't loaded.
     ///
     /// * `pos`: The position, in world blocks.
     pub fn block_light(&self, pos: [i32; 3]) -> u8 {
         LightGrid::block_light(&self.store, pos)
+    }
+
+    /// The sky light at a position, 0 to 15: what the open sky sends there at noon. 0 where
+    /// nothing is loaded.
+    ///
+    /// * `pos`: The position, in world blocks.
+    pub fn sky_light(&self, pos: [i32; 3]) -> u8 {
+        LightGrid::sky_light(&self.store, pos)
     }
 
     /// Every loaded block within `radius` blocks of `centre` (a sphere: the distance
@@ -525,6 +607,17 @@ impl World {
     ///
     /// Returns the same errors as [`World::set_block`].
     pub fn remove_block(&mut self, pos: [i32; 3]) -> Result<(), EditError> {
+        if self.block(pos).is_some_and(BlockId::is_weather_cover) {
+            // Snow comes off a layer at a time, and what's buried comes back.
+            self.check_editable(pos)?;
+            // Digging doesn't ask the time, so any will do.
+            let mut ground = Ground::new(&mut self.store, self.weather, Calendar::new(60));
+            weathering::dig(&mut ground, pos);
+            for cell in ground.edited {
+                flow::disturbed(&mut self.store, &mut self.flow, cell);
+            }
+            return Ok(());
+        }
         let left = self.fluid(pos).map_or(BlockId::Air, BlockId::Water);
         self.set_block(pos, left)
     }
@@ -624,6 +717,50 @@ impl World {
                 continue;
             }
             flow::tick(&mut self.store, &mut self.flow, cell);
+        }
+    }
+
+    /// A game tick of weather on the ground: snow, ice and icicles come and go on the
+    /// chunks within [`weathering::RADIUS`] of the player ([`weathering::tick_chunk`]), for
+    /// as long as [`WEATHER_BUDGET`] lasts. The chunks left over go first next time.
+    ///
+    /// A chunk waits while it or a neighbour isn't loaded or lit.
+    ///
+    /// * `eye`: The player's position, in blocks.
+    /// * `calendar`: The time, which the weather goes by.
+    pub fn tick_weather(&mut self, eye: [f32; 3], calendar: &Calendar) {
+        let [cx, _, cz] = chunk_at(eye);
+        let start = std::time::Instant::now();
+        let radius = weathering::RADIUS;
+        let side = (2 * radius + 1) as usize;
+        let mut ground = Ground::new(&mut self.store, self.weather, *calendar);
+        let mut next = self.weather_next;
+        for i in (0..side * side).map(|i| (i + self.weather_next) % (side * side)) {
+            if start.elapsed() >= WEATHER_BUDGET {
+                next = i;
+                break;
+            }
+            let pos = [
+                cx + (i % side) as i32 - radius,
+                0,
+                cz + (i / side) as i32 - radius,
+            ];
+            let ready = (-1..=1)
+                .all(|dx| (-1..=1).all(|dz| ground.store.contains([pos[0] + dx, 0, pos[2] + dz])));
+            if !ready || self.light_scheduler.conflicts(pos) || ground.store.unlit_within(pos, 1) {
+                continue;
+            }
+            weathering::tick_chunk(&mut ground, pos[0], pos[2], &mut self.weather_rng);
+        }
+        self.weather_next = next;
+        for cell in ground.edited {
+            flow::disturbed(&mut self.store, &mut self.flow, cell);
+            // Ice that thaws to water leaves what lay on it with nothing under it. (Only
+            // then: snow settling over a tall plant's foot mustn't take its top.)
+            if self.store.block(cell).is_some_and(BlockId::is_water) {
+                let above = Direction::Up.step(cell);
+                flow::drop_unsupported(&mut self.store, &mut self.flow, above);
+            }
         }
     }
 
@@ -878,6 +1015,99 @@ impl World {
     }
 }
 
+/// What the weather sees and changes ([`weathering::Cells`]): the loaded blocks, and the
+/// time it is.
+struct Ground<'a> {
+    /// The blocks.
+    store: &'a mut ChunkStore,
+    /// The weather.
+    weather: Weather,
+    /// The time.
+    calendar: Calendar,
+    /// The cells edited, for any water beside them to notice.
+    edited: Vec<[i32; 3]>,
+}
+
+impl<'a> Ground<'a> {
+    /// The loaded blocks at a time.
+    ///
+    /// * `store`: The blocks.
+    /// * `weather`: The weather.
+    /// * `calendar`: The time.
+    fn new(store: &'a mut ChunkStore, weather: Weather, calendar: Calendar) -> Self {
+        Self {
+            store,
+            weather,
+            calendar,
+            edited: Vec::new(),
+        }
+    }
+
+    /// A column's climate: mild where it isn't loaded.
+    fn column(&self, [x, _, z]: [i32; 3]) -> ColumnClimate {
+        let (chunk, [lx, _, lz]) = split_world_pos([x, 0, z]);
+        self.store
+            .chunk(chunk)
+            .map_or(ColumnClimate::MILD, |chunk| chunk.climate(lx, lz))
+    }
+}
+
+impl weathering::Cells for Ground<'_> {
+    fn block(&self, pos: [i32; 3]) -> Option<BlockId> {
+        self.store.block(pos)
+    }
+
+    fn fluid(&self, pos: [i32; 3]) -> Option<Fluid> {
+        self.store.fluid(pos)
+    }
+
+    fn buried(&self, pos: [i32; 3]) -> Option<Buried> {
+        self.store.buried(pos)
+    }
+
+    fn block_light(&self, pos: [i32; 3]) -> u8 {
+        LightGrid::block_light(self.store, pos)
+    }
+
+    fn surface(&self, x: i32, z: i32) -> Option<i32> {
+        let (chunk, [lx, _, lz]) = split_world_pos([x, 0, z]);
+        let chunk = self.store.chunk(chunk)?;
+        let stops = |&y: &usize| {
+            let block = chunk.row(y, lz)[lx];
+            block != BlockId::Air && weathering::stops_rain(block, chunk.fluid(lx, y, lz).is_some())
+        };
+        let top = (0..CHUNK_Y).rev().find(stops);
+        Some(top.map_or(0, |y| y as i32 + 1))
+    }
+
+    fn set(&mut self, pos: [i32; 3], block: BlockId) {
+        self.store.set_block(pos, block);
+        self.edited.push(pos);
+    }
+
+    fn bury(&mut self, pos: [i32; 3], buried: Buried) {
+        self.store.bury(pos, buried);
+    }
+
+    fn set_fluid(&mut self, pos: [i32; 3], fluid: Option<Fluid>) {
+        self.store.set_fluid(pos, fluid);
+    }
+
+    fn temperature(&self, pos: [i32; 3]) -> f32 {
+        let column = self.column(pos);
+        self.weather
+            .temperature(&column, pos[1] + MIN_Y, pos[2], &self.calendar)
+    }
+
+    fn precipitating(&self, pos: [i32; 3]) -> bool {
+        let column = self.column(pos);
+        let falling = self
+            .weather
+            .precipitation(&column, pos[1] + MIN_Y, pos[2], &self.calendar);
+        falling != Precipitation::None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -921,6 +1151,23 @@ mod tests {
 
     fn loaded(world: &World) -> usize {
         world.store.chunk_positions().count()
+    }
+
+    #[test]
+    fn a_point_is_under_water_only_below_its_surface() {
+        let mut world = World::new(1, [8.0, 200.0, 8.0], None);
+        let water = BlockId::Water(Fluid::Fresh);
+        world.set_block([8, 200, 8], water).unwrap();
+        let at = |y| world.submerged_in([8.5, y, 8.5]);
+        assert_eq!(at(200.5), Some(Submersion::Water));
+        assert_eq!(at(200.95), None, "above the surface, in the same cell");
+        assert_eq!(at(201.5), None);
+        world.set_block([8, 201, 8], water).unwrap();
+        assert_eq!(
+            world.submerged_in([8.5, 200.95, 8.5]),
+            Some(Submersion::Water),
+            "it goes on up"
+        );
     }
 
     #[test]
@@ -1543,6 +1790,70 @@ mod tests {
         assert_eq!(w.remove_block([3, 49, 3]), Ok(()));
         assert_eq!(w.block([3, 49, 3]), Some(BlockId::Air));
         assert_eq!(w.remove_block([100, 49, 3]), Err(EditError::NotLoaded));
+    }
+
+    #[test]
+    fn breaking_snow_takes_a_layer_and_gives_back_what_it_buried() {
+        let mut w = flat();
+        let at = [3, 50, 3];
+        w.set_block(at, BlockId::SnowLayers(2)).unwrap();
+        w.store.bury(
+            at,
+            Buried {
+                block: BlockId::TallGrass,
+                fluid: None,
+                above: None,
+            },
+        );
+        assert_eq!(w.remove_block(at), Ok(()));
+        assert_eq!(w.block(at), Some(BlockId::SnowLayers(1)));
+        assert_eq!(w.remove_block(at), Ok(()));
+        assert_eq!(w.block(at), Some(BlockId::TallGrass));
+    }
+
+    #[test]
+    #[ignore = "a measurement, not a check: run it in release with --nocapture"]
+    fn weather_cost() {
+        // Seed 42: cold land with snowy winters round the stone circles.
+        let eye = [-7864.0, 140.0, -7864.0];
+        let mut world = World::new(42, eye, None);
+        let start = std::time::Instant::now();
+        while loaded(&world) < 21 * 21 || start.elapsed().as_secs() < 8 {
+            world.update(eye);
+            std::thread::sleep(std::time::Duration::from_millis(4));
+        }
+        // The first hour it's snowing hard enough there.
+        let mut calendar = Calendar::new(60);
+        let column = world.climate_at(-7864, -7864).unwrap();
+        let cold_and_snowing = |calendar: &Calendar| {
+            world.weather.precipitation(&column, 70, -7864, calendar) == Precipitation::Snow
+                && world.weather.temperature(&column, 70, -7864, calendar) < -2.0
+        };
+        let mut hours = 0;
+        while !cold_and_snowing(&calendar) && hours < 24 * 96 * 3 {
+            calendar.step(60 * 60 / 1000 * 1000);
+            hours += 1;
+        }
+        println!("snow after {hours} steps: {}", cold_and_snowing(&calendar));
+        let (mut worst, mut total) = (0.0f64, 0.0);
+        const TICKS: u32 = 2400;
+        for _ in 0..TICKS {
+            let tick = std::time::Instant::now();
+            world.tick_weather(eye, &calendar);
+            let ms = tick.elapsed().as_secs_f64() * 1000.0;
+            (worst, total) = (worst.max(ms), total + ms);
+            world.update(eye);
+        }
+        let changed: usize = world
+            .store
+            .changed_chunks()
+            .filter_map(|pos| world.store.changes(pos, Vec::new()))
+            .map(|c| c.cells.len())
+            .sum();
+        println!(
+            "mean {:.3} ms, worst {worst:.3} ms a tick; {changed} cells changed",
+            total / f64::from(TICKS)
+        );
     }
 
     #[test]

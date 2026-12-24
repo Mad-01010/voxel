@@ -421,6 +421,7 @@ mod tests {
             GenScheduler::new(Arc::new(ChunkGenerator::new(42)), Some(Arc::new(cache)))
         };
         let changes = Arc::new(ChunkChanges {
+            buried: Vec::new(),
             cells: vec![(5, BlockId::Lamp, None)],
             waking: vec![77],
         });

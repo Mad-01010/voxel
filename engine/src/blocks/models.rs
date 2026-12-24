@@ -730,6 +730,18 @@ pub fn loose_rock_model(rock: Rock, pebbles: Pebbles) -> &'static [Cuboid] {
     LOOSE_ROCKS[category][count]
 }
 
+/// The snow layers' boxes, 1 to 7 layers: an eighth of a block each (Minecraft's
+/// `snow_height2` to `snow_height14` models).
+pub static SNOW_LAYERS: [[Cuboid; 1]; 7] = [
+    [cuboid([0.0, 0.0, 0.0], [16.0, 2.0, 16.0])],
+    [cuboid([0.0, 0.0, 0.0], [16.0, 4.0, 16.0])],
+    [cuboid([0.0, 0.0, 0.0], [16.0, 6.0, 16.0])],
+    [cuboid([0.0, 0.0, 0.0], [16.0, 8.0, 16.0])],
+    [cuboid([0.0, 0.0, 0.0], [16.0, 10.0, 16.0])],
+    [cuboid([0.0, 0.0, 0.0], [16.0, 12.0, 16.0])],
+    [cuboid([0.0, 0.0, 0.0], [16.0, 14.0, 16.0])],
+];
+
 /// TFC's fallen leaves models, by layers: a full-width slab, 1/16 of a block deep for
 /// one layer, then 2/16 more for each layer after (TFC's `fallen_leaves_height2` to
 /// `_height14`).

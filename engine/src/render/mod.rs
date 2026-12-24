@@ -1,8 +1,11 @@
 pub mod crack;
 pub mod depth;
 pub mod frustum;
+pub mod items;
 pub mod mipmaps;
 pub mod outline;
+pub mod particle_texture;
+pub mod particles;
 pub mod precipitation;
 pub mod sky;
 pub mod text;
@@ -21,14 +24,15 @@ use crate::{
     meshing::mesh::{MeshData, quad_indices},
     render::crack::CrackRenderer,
     render::depth::{DEPTH_FORMAT, DepthTexture},
+    render::items::{ItemDraw, ItemRenderer, hud_icons},
     render::outline::OutlineRenderer,
+    render::particles::ParticleRenderer,
     render::precipitation::PrecipitationRenderer,
     render::sky::SkyRenderer,
-    render::text::TextRenderer,
+    render::text::{Label, TextRenderer},
     render::ui::UiRenderer,
     render::vertex::Vertex,
-    ui::hud_vertices,
-    ui::icons,
+    ui::{count_vertices, hud_vertices, tooltip},
     world::chunk::{CHUNK_X, CHUNK_Y, CHUNK_Z, ChunkPos},
     world::snapshot::{FogSnapshot, FrameSnapshot, GpuStats, MeshUpdate},
     world::visibility::{SECTION_HEIGHT, SECTIONS, SectionPos},
@@ -69,6 +73,31 @@ struct CameraUniform {
     /// large translation loses more than the 0.003 blocks that keep morning glory's layers
     /// apart, so they flickered.
     relative_view_proj: [[f32; 4]; 4],
+}
+
+impl CameraUniform {
+    /// The camera for the hotbar's icons: it counts in screen pixels from the bottom left,
+    /// +z towards the player, in full daylight with no fog.
+    ///
+    /// * `screen`: The window size in pixels, as (width, height).
+    /// * `time_of_year`, `warmth_of_year`: For the colours of leaves and grass.
+    fn for_icons(screen: (u32, u32), time_of_year: f32, warmth_of_year: f32) -> Self {
+        let (w, h) = (screen.0 as f32, screen.1 as f32);
+        // Depth is reverse-Z, as everywhere: nearer is bigger, and 0 to 1 is in view.
+        let pixels = [
+            [2.0 / w, 0.0, 0.0, 0.0],
+            [0.0, 2.0 / h, 0.0, 0.0],
+            [0.0, 0.0, 1.0 / 2000.0, 0.0],
+            [-1.0, -1.0, 0.5, 1.0],
+        ];
+        Self {
+            view_proj: pixels,
+            relative_view_proj: pixels,
+            sky: [1.0, 1.0e9, 2.0e9, time_of_year],
+            eye: [0.0; 4],
+            fog_colour: [0.0, 0.0, 0.0, warmth_of_year],
+        }
+    }
 }
 
 /// Where the shader's clock wraps back to 0, in seconds. A float keeps fewer fractions
@@ -341,8 +370,15 @@ pub struct Renderer {
     outline: OutlineRenderer,
     /// Draws the cracks on the block being broken.
     crack: CrackRenderer,
+    items: ItemRenderer,
+    /// The hotbar's icons, and the camera that looks at them.
+    icons: ItemRenderer,
+    icon_camera: wgpu::Buffer,
+    icon_camera_bind_group: wgpu::BindGroup,
     /// Draws falling rain and snow.
     precipitation: PrecipitationRenderer,
+    /// Draws the particles.
+    particles: ParticleRenderer,
     /// Draw the sky.
     sky: SkyRenderer,
     /// Draw the UI.
@@ -431,6 +467,7 @@ impl Renderer {
             [0.0; 3],
             1.0,
             &FogSnapshot {
+                submerged: false,
                 colour: [0.0; 3],
                 start: 0.0,
                 end: 1.0,
@@ -674,10 +711,51 @@ impl Renderer {
             true,
         );
 
-        let outline = OutlineRenderer::new(&device, &camera_bind_group_layout, config.format);
-        let crack = CrackRenderer::new(&device, &queue, &camera_bind_group_layout, config.format);
+        let outline = OutlineRenderer::new(
+            &device,
+            &camera_bind_group_layout,
+            config.format,
+            texture_data.opaque_bounds(),
+        );
+        let crack = CrackRenderer::new(
+            &device,
+            &queue,
+            &camera_bind_group_layout,
+            config.format,
+            &texture_view,
+        );
+        let item_renderer = || {
+            ItemRenderer::new(
+                &device,
+                &camera_bind_group_layout,
+                &chunk_bind_group_layout,
+                &texture_bind_group_layout,
+                config.format,
+            )
+        };
+        let (items, icons) = (item_renderer(), item_renderer());
+        let icon_camera = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Icon Camera Buffer"),
+            contents: bytemuck::bytes_of(&CameraUniform::for_icons((1, 1), 0.0, 0.0)),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let icon_camera_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Icon Camera Bind Group"),
+            layout: &camera_bind_group_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: icon_camera.as_entire_binding(),
+            }],
+        });
         let precipitation =
             PrecipitationRenderer::new(&device, &queue, &camera_bind_group_layout, config.format);
+        let particles = ParticleRenderer::new(
+            &device,
+            &queue,
+            &camera_bind_group_layout,
+            &texture_bind_group_layout,
+            config.format,
+        );
         let sky = SkyRenderer::new(&device, &queue, config.format);
         let ui = UiRenderer::new(&device, &texture_bind_group_layout, config.format);
         let text = TextRenderer::new(&device, &queue, config.format);
@@ -704,7 +782,12 @@ impl Renderer {
             chunk_bind_group_layout,
             outline,
             crack,
+            items,
+            icons,
+            icon_camera,
+            icon_camera_bind_group,
             precipitation,
+            particles,
             sky,
             ui,
             text,
@@ -810,10 +893,24 @@ impl Renderer {
         }
     }
 
+    /// Switches between waiting for the screen before showing each frame (vsync) and
+    /// drawing as fast as the machine can.
+    pub fn toggle_frame_cap(&mut self) {
+        // `AutoNoVsync` is wgpu's pick of whichever unlocked mode there is (Immediate, else
+        // Mailbox), falling back to vsync where there's neither.
+        self.config.present_mode = if self.config.present_mode == wgpu::PresentMode::Fifo {
+            wgpu::PresentMode::AutoNoVsync
+        } else {
+            wgpu::PresentMode::Fifo
+        };
+        self.surface.configure(&self.device, &self.config);
+    }
+
     /// What the renderer holds, for the debug screen.
     pub fn stats(&self) -> GpuStats {
         GpuStats {
             mesh_bytes: self.mesh_bytes,
+            unlocked: self.config.present_mode != wgpu::PresentMode::Fifo,
         }
     }
 
@@ -877,18 +974,46 @@ impl Renderer {
         self.sky.update(&self.queue, snapshot);
         self.precipitation
             .update(&self.queue, &snapshot.weather, snapshot.eye, clock);
-        self.outline.set_target(&self.queue, snapshot.target_block);
-        self.crack.set_crack(&self.queue, snapshot.crack);
+        self.particles
+            .update(&self.queue, &snapshot.particles, snapshot.eye);
+        let items: Vec<ItemDraw> = snapshot.items.iter().map(ItemDraw::from).collect();
+        self.items.update(&self.device, &items);
+        self.outline
+            .set_target(&self.device, &snapshot.target_shape);
+        self.crack.set_crack(
+            &self.device,
+            snapshot
+                .crack
+                .map(|crack| (crack, &snapshot.crack_shape[..])),
+        );
 
         let screen = (self.config.width, self.config.height);
-        let hud_vertices = hud_vertices(&snapshot.hud, screen, icons::block_icon);
-        self.ui.update(&self.queue, screen, &hud_vertices);
+        self.ui.update(
+            &self.queue,
+            screen,
+            &hud_vertices(&snapshot.hud, screen),
+            &count_vertices(&snapshot.hud, screen),
+        );
+        self.icons
+            .update(&self.device, &hud_icons(&snapshot.hud, screen));
+        let icon_camera =
+            CameraUniform::for_icons(screen, snapshot.time_of_year, snapshot.warmth_of_year);
+        self.queue
+            .write_buffer(&self.icon_camera, 0, bytemuck::bytes_of(&icon_camera));
         self.text.prepare(
             &self.device,
             &self.queue,
             screen,
             snapshot.ui_scale,
             &snapshot.debug_lines,
+            snapshot.hud.tooltip.as_ref().map(|tip| {
+                let layout = tooltip::layout(screen, tip.name.len());
+                Label {
+                    text: &tip.name,
+                    at: layout.name,
+                    size: layout.text_size,
+                }
+            }),
         );
 
         let output = match self.surface.get_current_texture() {
@@ -920,7 +1045,12 @@ impl Renderer {
             });
 
         {
-            let [r, g, b] = snapshot.sky_colour;
+            // In water or lava there's no sky: what nothing covers is the fog.
+            let [r, g, b] = if snapshot.fog.submerged {
+                snapshot.fog.colour
+            } else {
+                snapshot.sky_colour
+            };
             let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Render Pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -950,7 +1080,9 @@ impl Renderer {
                 timestamp_writes: None,
                 multiview_mask: None,
             });
-            self.sky.draw(&mut render_pass);
+            if !snapshot.fog.submerged {
+                self.sky.draw(&mut render_pass);
+            }
 
             // Opaque geometry first, in any order: the depth buffer sorts it out.
             render_pass.set_pipeline(&self.pipeline);
@@ -969,6 +1101,12 @@ impl Renderer {
                     draw_buffers(&mut render_pass, buffers);
                 }
             }
+
+            self.items.draw(
+                &mut render_pass,
+                &self.camera_bind_group,
+                &self.texture_bind_group,
+            );
 
             // Then translucent geometry, blended over it, farthest sections first.
             let with_water: Vec<SectionPos> = snapshot
@@ -993,12 +1131,51 @@ impl Renderer {
                     draw_buffers(&mut render_pass, buffers);
                 }
             }
+            self.particles.draw(
+                &mut render_pass,
+                &self.camera_bind_group,
+                &self.texture_bind_group,
+            );
             self.precipitation
                 .draw(&mut render_pass, &self.camera_bind_group);
             self.crack.draw(&mut render_pass, &self.camera_bind_group);
             self.outline.draw(&mut render_pass, &self.camera_bind_group);
-            self.ui.draw(&mut render_pass, &self.texture_bind_group);
+            self.ui
+                .draw_under(&mut render_pass, &self.texture_bind_group);
             self.text.draw(&mut render_pass);
+        }
+        {
+            // The icons get a depth buffer of their own, so the world can't hide them,
+            // and the stack numbers go over them.
+            let mut icon_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Icon Pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.depth_texture.view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                occlusion_query_set: None,
+                timestamp_writes: None,
+                multiview_mask: None,
+            });
+            self.icons.draw(
+                &mut icon_pass,
+                &self.icon_camera_bind_group,
+                &self.texture_bind_group,
+            );
+            self.ui.draw_over(&mut icon_pass, &self.texture_bind_group);
         }
         self.queue.submit(std::iter::once(encoder.finish()));
         self.queue.present(output);
@@ -1028,6 +1205,8 @@ mod tests {
             ("block", include_str!("shaders/block.wgsl")),
             ("crack", include_str!("shaders/crack.wgsl")),
             ("outline", include_str!("shaders/outline.wgsl")),
+            ("items", items::SHADER),
+            ("particles", particles::SHADER),
             ("precipitation", include_str!("shaders/precipitation.wgsl")),
             ("sky", include_str!("shaders/sky.wgsl")),
             ("ui", include_str!("shaders/ui.wgsl")),

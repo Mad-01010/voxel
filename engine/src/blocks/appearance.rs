@@ -6,6 +6,7 @@ use crate::render::texture::TextureId;
 use crate::render::vertex::Vertex;
 use crate::world::light::MAX_LIGHT;
 use worldgen::{
+    fluid::Fluid,
     plants::{GrassHeight, GrassSpecies},
     rock::{Rock, RockForm},
     soil::{Kaolin, Soil, SoilBlock},
@@ -58,9 +59,13 @@ pub const WATER_FLOWING: u32 = 2;
 /// A face of lava's animation (see [`FLAG_WATER_SHIFT`]): animated like water, but not
 /// tinted.
 pub const WATER_LAVA: u32 = 3;
+/// Flag bit, above the water animation: a face of spring water (hot springs), which the
+/// shader tints TFC's fixed turquoise in place of the water colour map's colour (TFC's
+/// `ClientEventHandler`, 0x4ECBD7).
+pub const FLAG_SPRING: u32 = 1 << 26;
 
 // The fields packed into `Vertex::flags` mustn't overlap: flag bits 0-4, face 5-7,
-// colour map 8-9, flow 10-14, autumn row 16-23, water 24-25. A `const` item is evaluated while compiling, so a
+// colour map 8-9, flow 10-14, autumn row 16-23, water 24-25, spring 26. A `const` item is evaluated while compiling, so a
 // change that makes them overlap fails the build rather than a test.
 const _: () = {
     assert!(FLAG_SOLID_FAR < 1 << FLAG_FACE_SHIFT);
@@ -68,7 +73,7 @@ const _: () = {
     assert!(FLAG_COLOUR_SHIFT + 2 <= FLAG_FLOW_SHIFT);
     assert!(FLAG_FLOW_SHIFT + 5 <= FLAG_AUTUMN_SHIFT);
     assert!(FLAG_AUTUMN_SHIFT + 8 <= FLAG_WATER_SHIFT);
-    assert!(FLAG_WATER_SHIFT + 2 <= 32);
+    assert!(1 << (FLAG_WATER_SHIFT + 2) <= FLAG_SPRING);
 };
 
 /// Where a tinted face's colour comes from: one of TFC's colour maps, looked up in the
@@ -229,11 +234,30 @@ pub fn plant_look(look: &plants::PlantLook, texture: u8, tinted: bool) -> FaceLo
 /// How a face looks, for a face that's part of `part`: [`plant_look`] for plants (from
 /// the part's look), else [`face_look`].
 pub fn part_look(part: Part, face: Face) -> Option<FaceLook> {
+    let side = !matches!(face, Face::PosY | Face::NegY);
     match part.look {
-        Some(look) => Some(plant_look(look, part.texture, part.tinted)),
-        None => face_look(part.block, face),
+        // Grass under snow: the snow's edge down its sides, in place of the grass's.
+        None if part.texture == SNOWY_GRASS && side => {
+            let look = face_look(part.block, face)?;
+            Some(FaceLook {
+                overlay: Some(TextureId::GrassSnowySide),
+                decal: true,
+                tint_overlay: false,
+                ..look
+            })
+        }
+        // Half of some tall plants has no model, so no textures: what [`face_look`] says
+        // stands for it.
+        Some(look) if usize::from(part.texture) < look.textures.len() => {
+            Some(plant_look(look, part.texture, part.tinted))
+        }
+        _ => face_look(part.block, face),
     }
 }
+
+/// [`Part::texture`] of a grassy block with snow on it: its sides show the snow (TFC's
+/// `snowy` grass).
+pub const SNOWY_GRASS: u8 = 1;
 
 /// The texture of a soil block without grass: its dirt, coarse dirt, clay or mud (the
 /// sides of mud: see [`mud_end_texture`] for its top and bottom).
@@ -371,7 +395,8 @@ pub fn face_look(block: BlockId, face: Face) -> Option<FaceLook> {
         },
         // Powder snow borrows the snow texture: see `BlockId::PowderSnow`.
         BlockId::Snow | BlockId::PowderSnow => FaceLook::plain(TextureId::Snow),
-        BlockId::Ice => FaceLook::plain(TextureId::Ice),
+        BlockId::Ice | BlockId::FrozenWater => FaceLook::plain(TextureId::Ice),
+        BlockId::SnowLayers(_) => FaceLook::plain(TextureId::Snow),
         BlockId::SeaIce => FaceLook::plain(TextureId::SeaIce),
         BlockId::HydrothermalVent => FaceLook::plain(match face {
             Face::PosY => TextureId::VentTop,
@@ -499,7 +524,9 @@ pub fn face_look(block: BlockId, face: Face) -> Option<FaceLook> {
                 plant_look(look, 0, false)
             }
         }
-        BlockId::Krummholz(wood, tip) => plant_look(plants::krummholz_look(wood, tip), 0, false),
+        BlockId::Krummholz(wood, tip) | BlockId::SnowyKrummholz(wood, tip) => {
+            plant_look(plants::krummholz_look(wood, tip), 0, false)
+        }
         // A crop's ripe look, its upper half's a tall crop's lower half's when it has
         // none of its own.
         BlockId::Crop(crop, half) => {
@@ -653,6 +680,12 @@ pub fn make_vertex(
         TextureId::Lava(_) => WATER_LAVA,
         _ => 0,
     } << FLAG_WATER_SHIFT;
+    if matches!(
+        part.block,
+        BlockId::Water(Fluid::Spring) | BlockId::FlowingWater(Fluid::Spring, _)
+    ) {
+        flags |= FLAG_SPRING;
+    }
     if let ColourMap::Seasonal(row) = look.colour {
         flags |= (row as u32) << FLAG_AUTUMN_SHIFT;
     }
@@ -757,6 +790,7 @@ mod tests {
             format!("const WATER_STILL: u32 = {WATER_STILL}u;"),
             format!("const WATER_FLOWING: u32 = {WATER_FLOWING}u;"),
             format!("const WATER_LAVA: u32 = {WATER_LAVA}u;"),
+            format!("const FLAG_SPRING: u32 = {FLAG_SPRING}u;"),
         ] {
             assert!(shader.contains(&line), "block.wgsl should have `{line}`");
         }
@@ -907,6 +941,14 @@ mod tests {
             let look = face_look(BlockId::GRASS, face).unwrap();
             assert!(look.overlay.is_some());
             assert!(look.tint_overlay && !look.tint_base);
+        }
+    }
+
+    #[test]
+    fn a_bare_block_as_a_part_has_a_look_too() {
+        // As the particles ask: a tall plant's empty half used to index out of bounds.
+        for block in BlockId::all().filter(|&b| b != BlockId::Air) {
+            assert!(part_look(block.into(), Face::PosY).is_some(), "{block:?}");
         }
     }
 
@@ -1262,5 +1304,28 @@ mod tests {
             assert!(v.light[1] >= previous.1, "block level {level}");
             previous = (v.light[0], v.light[1]);
         }
+    }
+    #[test]
+    fn only_spring_water_is_marked_for_its_own_colour() {
+        let flags = |block: BlockId| {
+            make_vertex(
+                [0.0; 3],
+                Face::PosY,
+                [0.0; 2],
+                block,
+                CornerLight {
+                    ao: 3,
+                    block: 0.0,
+                    sky: 15.0,
+                },
+                MILD,
+            )
+            .flags
+                & FLAG_SPRING
+        };
+        assert_ne!(flags(BlockId::Water(Fluid::Spring)), 0);
+        assert_ne!(flags(BlockId::FlowingWater(Fluid::Spring, 3)), 0);
+        assert_eq!(flags(BlockId::Water(Fluid::Fresh)), 0);
+        assert_eq!(flags(BlockId::Water(Fluid::Salt)), 0);
     }
 }

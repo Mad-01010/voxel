@@ -58,9 +58,9 @@ impl SectionVisibility {
 
     /// Joins every pair of the faces in `faces`, a bitmask in [`Face::ALL`] order.
     fn join_all(&mut self, faces: u8) {
-        for face in 0..6 {
+        for (face, links) in self.links.iter_mut().enumerate() {
             if faces & (1 << face) != 0 {
-                self.links[face] |= faces;
+                *links |= faces;
             }
         }
     }

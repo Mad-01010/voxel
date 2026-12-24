@@ -1767,17 +1767,7 @@ impl ChunkGenerator {
             &mut feature_rng(self.seed, "underground_loose_rocks", chunk_x, chunk_z),
         );
         chunk.add_indicators(cave_rocks);
-        // Where a cave's water or lava meets its air, it flows. Departure: TFC picks these by
-        // how close two aquifers are (`shouldScheduleFluidUpdate`), and sees past the chunk.
-        for (x, y, z) in mask.iter() {
-            let fluid = matches!(
-                chunk.get(x, y, z),
-                TerrainBlock::Water(_) | TerrainBlock::Lava
-            );
-            if fluid && chunk.open_beside(x, y, z, false) {
-                chunk.wake_fluid(x, y, z);
-            }
-        }
+        wake_cave_fluids(&mut chunk, &mask);
         chunk.set_carved(mask);
         chunk
     }
@@ -2113,6 +2103,8 @@ struct NearbyGround<'a> {
     proto: &'a TerrainChunk,
     chunk: (i32, i32),
     columns: RefCell<HashMap<(i32, i32), ChunkSurface>>,
+    /// Neighbours' terrain, for the few things that ask for it ([`Ground::real_block`]).
+    protos: RefCell<HashMap<(i32, i32), TerrainChunk>>,
     rocks: RefCell<HashMap<(i32, i32), ChunkRocks<'a>>>,
 }
 
@@ -2133,6 +2125,7 @@ impl<'a> NearbyGround<'a> {
             proto,
             chunk: (chunk_x, chunk_z),
             columns: RefCell::default(),
+            protos: RefCell::default(),
             rocks: RefCell::default(),
         }
     }
@@ -2211,6 +2204,28 @@ impl Ground for NearbyGround<'_> {
             .then(|| self.proto.get(lx, ly as usize, lz))
     }
 
+    fn real_block(&self, x: i32, y: i32, z: i32) -> Option<(TerrainBlock, Option<Fluid>)> {
+        let ly = y - MIN_Y;
+        if !(0..WORLD_HEIGHT as i32).contains(&ly) {
+            return None;
+        }
+        let (chunk, (lx, lz)) = Self::split(x, z);
+        let block = if chunk == self.chunk {
+            self.proto.get(lx, ly as usize, lz)
+        } else {
+            self.protos
+                .borrow_mut()
+                .entry(chunk)
+                .or_insert_with(|| self.generator.generate_proto(chunk.0, chunk.1))
+                .get(lx, ly as usize, lz)
+        };
+        let fluid = match block {
+            TerrainBlock::Water(fluid) => Some(fluid),
+            _ => None,
+        };
+        Some((block, fluid))
+    }
+
     fn surface_rock(&self, x: i32, z: i32) -> Rock {
         let (chunk, _) = Self::split(x, z);
         let mut cache = self.rocks.borrow_mut();
@@ -2228,6 +2243,50 @@ impl Ground for NearbyGround<'_> {
 
     fn tide(&self, x: i32, z: i32) -> f64 {
         self.generator.shores.tide(x, z)
+    }
+}
+
+/// Wakes the water and lava that meets a cave's air, so it flows in once the chunk loads:
+/// the caves' own, and whatever else they cut in under or beside (a lake's or a flooded
+/// hollow's water, which would otherwise stand round a pocket of air for good).
+///
+/// Departure: TFC picks these by how close two aquifers are
+/// (`shouldScheduleFluidUpdate`), and sees past the chunk.
+///
+/// * `chunk`: The chunk, carved.
+/// * `mask`: The cells the caves carved.
+fn wake_cave_fluids(chunk: &mut TerrainChunk, mask: &CarvingMask) {
+    let fluid = |chunk: &TerrainChunk, x, y, z| {
+        matches!(
+            chunk.get(x, y, z),
+            TerrainBlock::Water(_) | TerrainBlock::Lava
+        )
+    };
+    let w = CHUNK_WIDTH as usize;
+    let mut waking = std::collections::BTreeSet::new();
+    for (x, y, z) in mask.iter() {
+        if fluid(chunk, x, y, z) {
+            if chunk.open_beside(x, y, z, false) {
+                waking.insert((x, y, z));
+            }
+        } else if chunk.get(x, y, z) == TerrainBlock::Air {
+            // What could pour in: from above or from a side. One before 0 wraps round.
+            let beside = [
+                (x, y + 1, z),
+                (x.wrapping_sub(1), y, z),
+                (x + 1, y, z),
+                (x, y, z.wrapping_sub(1)),
+                (x, y, z + 1),
+            ];
+            waking.extend(
+                beside.into_iter().filter(|&(x, y, z)| {
+                    x < w && y < WORLD_HEIGHT && z < w && fluid(chunk, x, y, z)
+                }),
+            );
+        }
+    }
+    for (x, y, z) in waking {
+        chunk.wake_fluid(x, y, z);
     }
 }
 
@@ -3168,6 +3227,32 @@ mod tests {
         chunk.set(4, 200, 9, TerrainBlock::Air);
         assert_eq!(chunk.fluid(4, 200, 9), None, "set replaces the whole cell");
         assert_eq!(chunk.waterlogged().count(), 1);
+    }
+
+    #[test]
+    fn water_round_a_caves_air_is_woken_even_if_the_caves_didnt_put_it_there() {
+        let water = TerrainBlock::Water(Fluid::Fresh);
+        let mut chunk = TerrainChunk::new();
+        for x in 4..7 {
+            for y in 50..53 {
+                for z in 4..7 {
+                    chunk.set(x, y, z, water);
+                }
+            }
+        }
+        // One carved pocket in the middle of a body of water the caves didn't place.
+        chunk.set(5, 51, 5, TerrainBlock::Air);
+        let mut mask = CarvingMask::new();
+        mask.set(5, 51, 5);
+        wake_cave_fluids(&mut chunk, &mask);
+        let woken: Vec<_> = chunk.waking_fluids().collect();
+        assert_eq!(
+            woken.len(),
+            5,
+            "above and the four sides, not below: {woken:?}"
+        );
+        assert!(woken.contains(&[5, 52, 5]));
+        assert!(!woken.contains(&[5, 50, 5]));
     }
 
     #[test]

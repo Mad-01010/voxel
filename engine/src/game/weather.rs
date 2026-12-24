@@ -58,6 +58,16 @@ impl LocalWeather {
         }
     }
 
+    /// The world's weather.
+    pub fn weather(&self) -> Weather {
+        self.weather
+    }
+
+    /// Whether it's raining or snowing where the player is.
+    pub fn raining(&self) -> bool {
+        self.intensity > 0.0
+    }
+
     /// The weather at a spot right now.
     ///
     /// * `climate`: The column's climate.

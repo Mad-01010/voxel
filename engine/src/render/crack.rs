@@ -1,13 +1,13 @@
-//! Draws the cracks over the block being broken: a box a hair bigger than the block, with one
-//! of ten crack pictures on it, blended over the scene. Owns its pipeline, its textures and one
-//! small vertex buffer; knows nothing about the world, only a block position and a stage.
+//! Draws the cracks over the block being broken: its faces again, with one of ten crack
+//! pictures on them, blended over the scene. Owns its pipeline, its textures and its vertex
+//! buffer; knows nothing about the world, only a block's faces and a stage.
 
 use wgpu::util::DeviceExt;
 
 use crate::{
     render::depth::DEPTH_FORMAT,
     ui::crack::{CrackVertex, crack_vertices},
-    world::snapshot::{CRACK_STAGES, Crack},
+    world::snapshot::{CRACK_STAGES, Crack, ShapeQuad},
 };
 
 /// The crack pictures, one above the next (`engine/gen/destroy_gen.py`).
@@ -17,9 +17,6 @@ const STRIP: &[u8] = include_bytes!(concat!(
 ));
 /// One picture's size, in pixels.
 const SIZE: u32 = 16;
-/// How many vertices the box has: six faces of two triangles.
-const VERTEX_COUNT: u32 = 36;
-
 /// The strip's pixels: every picture's rows, one after another, which is also the order the
 /// GPU wants its layers in.
 ///
@@ -38,8 +35,11 @@ pub struct CrackRenderer {
     pipeline: wgpu::RenderPipeline,
     /// The pictures and their sampler (group 1).
     textures: wgpu::BindGroup,
-    vertex_buffer: wgpu::Buffer,
-    visible: bool,
+    /// The faces and how many vertices they are, or `None` when nothing's cracked. Made
+    /// again only when the crack or the shape changes.
+    faces: Option<(wgpu::Buffer, u32)>,
+    /// What the faces were made from.
+    shown: Option<(Crack, Vec<ShapeQuad>)>,
 }
 
 impl CrackRenderer {
@@ -48,11 +48,13 @@ impl CrackRenderer {
     /// * `device`, `queue`: The GPU.
     /// * `camera_layout`: The layout of the camera's bind group (group 0).
     /// * `colour_format`: The format of what's drawn onto.
+    /// * `block_textures`: The blocks' texture array.
     pub fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         camera_layout: &wgpu::BindGroupLayout,
         colour_format: wgpu::TextureFormat,
+        block_textures: &wgpu::TextureView,
     ) -> Self {
         let texture = device.create_texture_with_data(
             queue,
@@ -77,9 +79,12 @@ impl CrackRenderer {
             dimension: Some(wgpu::TextureViewDimension::D2Array),
             ..Default::default()
         });
-        // Nearest, so the pixels stay square.
+        // Nearest, so the pixels stay square; repeating, as a face that reaches out of its
+        // cell (a nudged plant) has coordinates past 1.
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("Crack Sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
             mag_filter: wgpu::FilterMode::Nearest,
             min_filter: wgpu::FilterMode::Nearest,
             ..Default::default()
@@ -103,6 +108,16 @@ impl CrackRenderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let textures = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -117,6 +132,10 @@ impl CrackRenderer {
                     binding: 1,
                     resource: wgpu::BindingResource::Sampler(&sampler),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(block_textures),
+                },
             ],
         });
 
@@ -130,7 +149,9 @@ impl CrackRenderer {
             immediate_size: 0,
         });
         // The same order as the fields of `CrackVertex`, and the shader's @location numbers.
-        let attributes = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Uint32];
+        let attributes = wgpu::vertex_attr_array![
+            0 => Float32x3, 1 => Float32x2, 2 => Uint32, 3 => Float32x2, 4 => Uint32, 5 => Uint32
+        ];
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("Crack Pipeline"),
             layout: Some(&layout),
@@ -154,10 +175,11 @@ impl CrackRenderer {
                 })],
                 compilation_options: Default::default(),
             }),
-            // No culling: the far faces fail the depth test against the block itself.
+            // Back faces are dropped, as the blocks' are: a plant has both sides as faces of
+            // their own, and would be cracked twice over.
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
+                cull_mode: Some(wgpu::Face::Back),
                 ..Default::default()
             },
             // Hidden behind nearer blocks, but never hiding anything: it's see-through.
@@ -177,29 +199,38 @@ impl CrackRenderer {
         Self {
             pipeline,
             textures,
-            vertex_buffer: device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("Crack Vertex Buffer"),
-                size: VERTEX_COUNT as u64 * std::mem::size_of::<CrackVertex>() as u64,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }),
-            visible: false,
+            faces: None,
+            shown: None,
         }
     }
 
-    /// Call once a frame, before drawing: where the cracks go, or `None` for none.
+    /// Call once a frame, before drawing: what's cracked and the faces it has, or `None`
+    /// for no cracks.
     ///
-    /// * `queue`: The GPU queue.
-    /// * `crack`: The block and how cracked it is.
-    pub fn set_crack(&mut self, queue: &wgpu::Queue, crack: Option<Crack>) {
-        self.visible = crack.is_some();
-        if let Some(crack) = crack {
-            queue.write_buffer(
-                &self.vertex_buffer,
-                0,
-                bytemuck::cast_slice(&crack_vertices(crack.cell, crack.stage)),
-            );
+    /// * `device`: The GPU.
+    /// * `crack`: The block and how cracked it is, with its shape.
+    pub fn set_crack(&mut self, device: &wgpu::Device, crack: Option<(Crack, &[ShapeQuad])>) {
+        let same = match (&self.shown, crack) {
+            (Some((was, shape)), Some((now, new_shape))) => *was == now && shape == new_shape,
+            (None, None) => true,
+            _ => false,
+        };
+        if same {
+            return;
         }
+        self.shown = crack.map(|(crack, shape)| (crack, shape.to_vec()));
+        self.faces = crack.and_then(|(crack, shape)| {
+            let vertices = crack_vertices(shape, crack.cell, crack.stage);
+            // A buffer can't be empty.
+            (!vertices.is_empty()).then(|| {
+                let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("Crack Vertex Buffer"),
+                    contents: bytemuck::cast_slice(&vertices),
+                    usage: wgpu::BufferUsages::VERTEX,
+                });
+                (buffer, vertices.len() as u32)
+            })
+        });
     }
 
     /// Draws inside the main render pass, after the chunks.
@@ -207,14 +238,14 @@ impl CrackRenderer {
     /// * `pass`: The render pass.
     /// * `camera`: The camera's bind group.
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, camera: &wgpu::BindGroup) {
-        if !self.visible {
+        let Some((buffer, count)) = &self.faces else {
             return;
-        }
+        };
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, camera, &[]);
         pass.set_bind_group(1, &self.textures, &[]);
-        pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
-        pass.draw(0..VERTEX_COUNT, 0..1);
+        pass.set_vertex_buffer(0, buffer.slice(..));
+        pass.draw(0..*count, 0..1);
     }
 }
 

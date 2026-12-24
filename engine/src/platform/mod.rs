@@ -244,10 +244,14 @@ fn map_key(code: KeyCode) -> Option<Key> {
         KeyCode::KeyD => Key::D,
         KeyCode::Space => Key::Space,
         KeyCode::ShiftLeft => Key::LShift,
+        KeyCode::ControlLeft => Key::LControl,
+        KeyCode::KeyQ => Key::Q,
+        KeyCode::KeyG => Key::G,
         KeyCode::Escape => Key::Escape,
         KeyCode::KeyT => Key::T,
         KeyCode::KeyY => Key::Y,
         KeyCode::F3 => Key::F3,
+        KeyCode::F4 => Key::F4,
         KeyCode::Digit1 => Key::Num1,
         KeyCode::Digit2 => Key::Num2,
         KeyCode::Digit3 => Key::Num3,
@@ -296,10 +300,14 @@ mod tests {
             (KeyCode::KeyD, Key::D),
             (KeyCode::Space, Key::Space),
             (KeyCode::ShiftLeft, Key::LShift),
+            (KeyCode::ControlLeft, Key::LControl),
+            (KeyCode::KeyQ, Key::Q),
+            (KeyCode::KeyG, Key::G),
             (KeyCode::Escape, Key::Escape),
             (KeyCode::KeyT, Key::T),
             (KeyCode::KeyY, Key::Y),
             (KeyCode::F3, Key::F3),
+            (KeyCode::F4, Key::F4),
         ];
         for (code, key) in expected {
             assert_eq!(map_key(code), Some(key), "{code:?}");
@@ -328,7 +336,7 @@ mod tests {
     #[test]
     fn unused_keys_are_ignored() {
         for code in [
-            KeyCode::KeyQ,
+            KeyCode::KeyZ,
             KeyCode::Digit0,
             KeyCode::ShiftRight,
             KeyCode::F1,

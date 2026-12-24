@@ -562,6 +562,16 @@ pub trait Ground {
     /// * `x`, `y`, `z`: The block, in blocks (TFC y).
     fn block(&self, x: i32, y: i32, z: i32) -> Option<TerrainBlock>;
 
+    /// The block as the terrain really has it, with its water, even in a neighbouring chunk:
+    /// caves, carvers and all. That generates the neighbour's terrain, so it's only for what's
+    /// rare and can't go by its shape (a lake's banks). `None` if there's no telling.
+    ///
+    /// * `x`, `y`, `z`: The block, in blocks (TFC y).
+    fn real_block(&self, x: i32, y: i32, z: i32) -> Option<(TerrainBlock, Option<Fluid>)> {
+        self.block(x, y, z)
+            .map(|block| (block, self.fluid(x, y, z)))
+    }
+
     /// The rock at the surface of a column (TFC's `RockData.getSurfaceRock`: the top
     /// layer of the rock map, whatever the soil over it).
     ///
@@ -1330,6 +1340,23 @@ fn creeping_faces(
         .collect()
 }
 
+/// Turns hot springs' pool cells that lie under fresh water into fresh water: no spring
+/// shows on the bed of a lake, and a dry one leaves no pocket of air there. A departure
+/// from TFC, whose springs and lakes overlap as they fall.
+///
+/// It's done column by column once everything is in, so it comes out the same whichever
+/// was placed first, and in every chunk a spring crosses. The bowl of hardened rock stays.
+///
+/// * `chunk`: The chunk.
+/// * `pools`: The pool cells, as positions in the chunk.
+fn drown_pools(chunk: &mut TerrainChunk, pools: &[(usize, usize, usize)]) {
+    for &(x, y, z) in pools {
+        if y + 1 < WORLD_HEIGHT && chunk.fluid(x, y + 1, z) == Some(Fluid::Fresh) {
+            chunk.set(x, y, z, TerrainBlock::Water(Fluid::Fresh));
+        }
+    }
+}
+
 /// Finishes chunk `(chunk_x, chunk_z)` by applying every placement that lands in it,
 /// from the placements of the chunks around it.
 ///
@@ -1353,6 +1380,8 @@ pub fn apply(
     let mut ordered: Vec<&Placements> = origins.to_vec();
     ordered.sort_by_key(|p| p.chunk);
     let mut placed = 0;
+    // The cells hot springs filled or opened, to drown if a lake covers them.
+    let mut pools = Vec::new();
     for step in Step::ALL {
         for origin in &ordered {
             for placement in origin.step(step) {
@@ -1399,6 +1428,11 @@ pub fn apply(
                             }
                         }
                         Condition::Pool => {
+                            if matches!(placement.block, TerrainBlock::Air)
+                                || placement.block == TerrainBlock::Water(Fluid::Spring)
+                            {
+                                pools.push(at);
+                            }
                             chunk.set(x, y, z, placement.block);
                             if y + 1 < WORLD_HEIGHT && !chunk.get(x, y + 1, z).is_water() {
                                 chunk.set(x, y + 1, z, TerrainBlock::Air);
@@ -1510,6 +1544,7 @@ pub fn apply(
             }
         }
     }
+    drown_pools(chunk, &pools);
     placed
 }
 
@@ -2497,5 +2532,41 @@ mod tests {
         assert!(!sturdy(TerrainBlock::Groundcover(
             crate::plants::Groundcover::Clam
         )));
+    }
+    #[test]
+    fn a_hot_spring_under_a_lake_is_drowned_whichever_comes_first() {
+        let rock = TerrainBlock::Stone;
+        let fresh = TerrainBlock::Water(Fluid::Fresh);
+        let pool = |x, block| Placement {
+            pos: [x, 10 + MIN_Y, 8],
+            block,
+            condition: Condition::Pool,
+        };
+        let lake = |x| Placement {
+            pos: [x, 11 + MIN_Y, 8],
+            block: fresh,
+            condition: Condition::Lake {
+                replaces_water: false,
+            },
+        };
+        let mut springs = Placements::new(0, 0);
+        let spring = TerrainBlock::Water(Fluid::Spring);
+        springs.push(Step::LargeFeatures, pool(4, spring));
+        springs.push(Step::LargeFeatures, pool(5, TerrainBlock::Air));
+        springs.push(Step::LargeFeatures, pool(6, spring));
+        // Lakes from the chunks before and after in the order of applying.
+        for origin in [-1, 1] {
+            let mut lakes = Placements::new(origin, 0);
+            lakes.push(Step::LargeFeatures, lake(4));
+            lakes.push(Step::LargeFeatures, lake(5));
+            let mut chunk = TerrainChunk::new();
+            for i in 0..16 * 16 * 11 {
+                chunk.set(i % 16, i / 256, i / 16 % 16, rock);
+            }
+            apply(&mut chunk, 0, 0, &[&springs, &lakes]);
+            assert_eq!(chunk.get(4, 10, 8), fresh, "from chunk {origin}");
+            assert_eq!(chunk.get(5, 10, 8), fresh, "a dry one");
+            assert_eq!(chunk.get(6, 10, 8), spring, "out of the lake");
+        }
     }
 }

@@ -11,7 +11,7 @@ use winit::{
 use crate::{
     game::{Game, save::default_folder},
     platform::frame_stats::{FrameStats, FrameSummary},
-    platform::{Platform, PlatformEvent},
+    platform::{Platform, PlatformEvent, input::Key},
     render::Renderer,
 };
 
@@ -228,6 +228,11 @@ impl Running {
 
         for _ in 0..advance_clock(&mut self.accumulator, dt) {
             self.game.update(&self.platform.input, TICK);
+            // The renderer's business, not the game's. Read here, before the press is
+            // forgotten: when frames are quick, most of them run no ticks at all.
+            if self.platform.input.key_pressed(Key::F4) {
+                self.renderer.toggle_frame_cap();
+            }
             self.platform.input.end_tick();
         }
         let want = self.game.wants_capture() && self.platform.window_info.focused;

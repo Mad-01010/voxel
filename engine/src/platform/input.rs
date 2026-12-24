@@ -14,12 +14,19 @@ pub enum Key {
     D,
     Space,
     LShift,
+    LControl,
     Escape,
+    /// Drops the selected item (with [`Key::LControl`], the whole stack).
+    Q,
+    /// Switches between survival and creative.
+    G,
     T,
     /// Skips the calendar a month on.
     Y,
     /// Toggles the debug screen.
     F3,
+    /// Unlocks the frame rate, or locks it to the screen's again.
+    F4,
     Num1,
     Num2,
     Num3,

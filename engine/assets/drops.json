@@ -1,0 +1,41 @@
+{
+  "rules": [
+    { "block": ["Rock/*/Raw", "Rock/*/Hardened"],
+      "drops": [{ "item": "Rock/$1/Loose/One", "count": [1, 4] }] },
+    { "block": "Rock/*/Spike/**",
+      "drops": [{ "item": "Rock/$1/Loose/One", "count": [1, 2] }] },
+    { "block": "Rock/*/Loose/Two", "drops": [{ "item": "Rock/$1/Loose/One", "count": 2 }] },
+    { "block": "Rock/*/Loose/Three", "drops": [{ "item": "Rock/$1/Loose/One", "count": 3 }] },
+    { "block": "Rock/*/MossyLoose/Two", "drops": [{ "item": "Rock/$1/MossyLoose/One", "count": 2 }] },
+    { "block": "Rock/*/MossyLoose/Three", "drops": [{ "item": "Rock/$1/MossyLoose/One", "count": 3 }] },
+
+    { "block": ["Soil/Grass/*", "Soil/Duff/*"], "drops": [{ "item": "Soil/Dirt/$1" }] },
+    { "block": ["Soil/ClayGrass/*", "Soil/ClayDuff/*"], "drops": [{ "item": "Soil/Clay/$1" }] },
+    { "block": "PeatGrass", "drops": [{ "item": "Peat" }] },
+    { "block": "Kaolin/Grass", "drops": [{ "item": "Kaolin/Red" }] },
+
+    { "block": "Wood/*/Log/*", "drops": [{ "item": "Wood/$1/Log/Y" }] },
+    { "block": ["Wood/*/Leaves", "FruitLeaves/*"],
+      "drops": [{ "item": "Stick/One", "count": [1, 2], "chance": 0.05 }] },
+    { "block": "FallenLeaves/*/One", "drops": [{ "item": "FallenLeaves/$1/One" }] },
+    { "block": "FallenLeaves/*/Two", "drops": [{ "item": "FallenLeaves/$1/One", "count": 2 }] },
+    { "block": "FallenLeaves/*/Three", "drops": [{ "item": "FallenLeaves/$1/One", "count": 3 }] },
+    { "block": "FallenLeaves/*/Four", "drops": [{ "item": "FallenLeaves/$1/One", "count": 4 }] },
+    { "block": "FallenLeaves/*/Five", "drops": [{ "item": "FallenLeaves/$1/One", "count": 5 }] },
+    { "block": "FallenLeaves/*/Six", "drops": [{ "item": "FallenLeaves/$1/One", "count": 6 }] },
+    { "block": "FallenLeaves/*/Seven", "drops": [{ "item": "FallenLeaves/$1/One", "count": 7 }] },
+    { "block": "Stick/*", "drops": [{ "item": "Stick/One" }] },
+
+    { "block": ["Krummholz/**", "SnowyKrummholz/**", "BerryBush/**", "Cane/**"],
+      "drops": [{ "item": "Stick/One" }] },
+    { "block": "FruitBranch/**", "drops": [{ "item": "Stick/One", "count": [1, 4] }] },
+    { "block": "Bamboo/*/*", "drops": [{ "item": "Bamboo/$1/None" }] },
+
+    { "block": ["Plant/*", "TallPlant/**", "ShortGrass/**", "TallGrass", "Crop/**", "Banana/*",
+                "Saguaro/*", "SaguaroFruit", "Kelp/**", "ColumnPlant/**", "Vines/*", "Creeping/**",
+                "Rotatable/**", "GiantKelp/*", "GiantKelpFlower/**", "Coral/**"],
+      "drops": [] },
+
+    { "block": ["Snow", "SnowLayers/*", "PowderSnow", "Ice", "FrozenWater", "SeaIce"], "drops": [] }
+  ]
+}

@@ -3,9 +3,9 @@
 
 use crate::{render::depth::DEPTH_FORMAT, ui::UiVertex};
 
-/// The most vertices one frame's HUD may have. A hotbar is a few dozen quads, so this
-/// is generous. Extra vertices are dropped, a whole quad at a time.
-const MAX_VERTICES: usize = 6 * 512;
+/// The most vertices one frame's HUD may have. Stack numbers make nine slots a few hundred
+/// quads, so this is generous. Extra vertices are dropped, a whole quad at a time.
+const MAX_VERTICES: usize = 6 * 1024;
 
 /// How a [`UiVertex`] maps onto the shader's inputs. Offsets are worked out from the
 /// order and sizes, so this has to follow the field order of `UiVertex`.
@@ -38,6 +38,8 @@ pub struct UiRenderer {
     vertex_buffer: wgpu::Buffer,
     /// How many vertices of `vertex_buffer` to draw this frame.
     vertex_count: u32,
+    /// How many of them go under the icons.
+    under_count: u32,
 }
 
 impl UiRenderer {
@@ -162,6 +164,7 @@ impl UiRenderer {
             screen_bind_group,
             vertex_buffer,
             vertex_count: 0,
+            under_count: 0,
         }
     }
 
@@ -169,15 +172,24 @@ impl UiRenderer {
     ///
     /// * `queue`: The GPU queue.
     /// * `screen`: The window size in pixels, as (width, height).
-    /// * `vertices`: The HUD's triangles. Anything past `MAX_VERTICES` is dropped, back
-    ///   to a whole quad so no half-drawn triangle is left over.
-    pub fn update(&mut self, queue: &wgpu::Queue, screen: (u32, u32), vertices: &[UiVertex]) {
+    /// * `under`: The HUD's triangles that go under the icons.
+    /// * `over`: The ones that go over them. Anything past `MAX_VERTICES` in all is
+    ///   dropped, back to a whole quad so no half-drawn triangle is left over.
+    pub fn update(
+        &mut self,
+        queue: &wgpu::Queue,
+        screen: (u32, u32),
+        under: &[UiVertex],
+        over: &[UiVertex],
+    ) {
         let screen_uniform = ScreenUniform {
             size: [screen.0 as f32, screen.1 as f32],
             _pad: [0.0; 2],
         };
         queue.write_buffer(&self.screen_buffer, 0, bytemuck::bytes_of(&screen_uniform));
 
+        let vertices = [under, over].concat();
+        self.under_count = under.len().min(MAX_VERTICES) as u32;
         let capped = vertices.len().min(MAX_VERTICES);
         let count = capped - capped % 6; // whole quads only
         self.vertex_count = count as u32;
@@ -190,18 +202,36 @@ impl UiRenderer {
         }
     }
 
-    /// Draws inside the main render pass, after everything else, so the HUD is on top.
+    /// Draws what goes under the icons, inside the main render pass, after everything else.
     ///
     /// * `pass`: The render pass to draw into.
     /// * `textures`: The block texture bind group, at group 1.
-    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, textures: &wgpu::BindGroup) {
-        if self.vertex_count == 0 {
+    pub fn draw_under(&self, pass: &mut wgpu::RenderPass<'_>, textures: &wgpu::BindGroup) {
+        self.draw(pass, textures, 0..self.under_count);
+    }
+
+    /// Draws what goes over the icons, inside their pass, after them.
+    ///
+    /// * `pass`: The render pass to draw into.
+    /// * `textures`: The block texture bind group, at group 1.
+    pub fn draw_over(&self, pass: &mut wgpu::RenderPass<'_>, textures: &wgpu::BindGroup) {
+        self.draw(pass, textures, self.under_count..self.vertex_count);
+    }
+
+    /// Draws some of the vertices.
+    fn draw(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        textures: &wgpu::BindGroup,
+        vertices: std::ops::Range<u32>,
+    ) {
+        if vertices.is_empty() {
             return;
         }
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.screen_bind_group, &[]);
         pass.set_bind_group(1, textures, &[]);
         pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
-        pass.draw(0..self.vertex_count, 0..1);
+        pass.draw(vertices, 0..1);
     }
 }

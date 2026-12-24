@@ -14,8 +14,11 @@
 //! Nothing is kept between calls, and nothing is saved: the weather at a moment is worked out
 //! from the world's seed and the calendar alone.
 //!
-//! Not ported: wind, thunder and morning fog; snow lying on the ground and water freezing over
-//! (`WeatherHelpers.onTickChunk`). Plants and leaves don't turn the seasons round in the
+//! Wind is TFC's `getWind` without its prevailing winds over the sea (which only biomes
+//! tagged for them get: the weather doesn't know about biomes).
+//!
+//! Not ported: thunder and morning fog. (Snow lying and water freezing are
+//! `super::weathering`.) Plants and leaves don't turn the seasons round in the
 //! southern hemisphere, though the temperature here does.
 //!
 //! Pure: must not depend on chunks, meshing or rendering. Heights are TFC's y, as in worldgen.
@@ -42,6 +45,7 @@ const RAIN_LENGTH: (u32, u32) = (12_000, 24_000);
 /// TFC's salts: what keeps its random numbers for different things apart.
 const RAIN_LENGTH_SALT: u64 = 8_917_234_598_231_321;
 const RAIN_INTENSITY_SALT: u64 = 9_797_234_798_136_713;
+const WIND_SALT: u64 = 129_341_623_413;
 const DAILY_TEMPERATURE_SALT: u64 = 1_986_239_412_341;
 const CLIMATE_SALT: u64 = 719_283_741_234;
 
@@ -164,6 +168,31 @@ impl Weather {
         Xoroshiro::from_state(mix(number as u64, self.seed), salt)
     }
 
+    /// The wind at a place: which way it blows along x and z, as long as it is strong
+    /// (1 is 115 km/h, the most there can be). A new one each day, stronger on a rainy one
+    /// and the higher up it's felt; still air well below the sea (TFC's `getWind`).
+    ///
+    /// * `column`: The place's climate.
+    /// * `y`: Its height (TFC's y).
+    /// * `calendar`: The time.
+    pub fn wind(&self, column: &ColumnClimate, y: i32, calendar: &Calendar) -> [f32; 2] {
+        if (y as f32) < SEA_LEVEL - 6.0 {
+            return [0.0, 0.0];
+        }
+        let mut random = self.random(calendar.total_days() as i64, WIND_SALT);
+        let raining = self.rain_intensity(column, calendar) > 0.0;
+        let mut intensity = gaussian(&mut random) * 0.3 + 0.45;
+        intensity *= if raining { 0.35 } else { 0.25 };
+        // A fat tail: past a gentle breeze, any strength at all.
+        if intensity > 0.23 {
+            intensity = random.next_f32() * 0.75 + 0.25;
+        }
+        intensity += clamped_map(y as f32, (SEA_LEVEL, SEA_LEVEL + 128.0), (0.0, 0.25));
+        let intensity = intensity.clamp(0.0, 1.0);
+        let angle = random.next_f32() * std::f32::consts::TAU;
+        [angle.cos() * intensity, angle.sin() * intensity]
+    }
+
     /// How hard it's raining, where all the rain falls: 0 to 1, or -1 when there's none
     /// anywhere (TFC's `getRain`). It builds up to the middle of a spell and dies away again.
     ///
@@ -263,6 +292,22 @@ const _: () = assert!(
     TICKS_IN_DAY == 24_000,
     "Minecraft's and TFC's days are as long"
 );
+
+/// A number from the normal distribution round 0 with a spread of 1, as Java's
+/// `nextGaussian` draws it (Marsaglia's polar method).
+///
+/// * `random`: Where the numbers come from.
+fn gaussian(random: &mut Xoroshiro) -> f32 {
+    // Java's `nextDouble`: the top 53 bits.
+    let mut next = || (random.next_long() >> 11) as f64 * (1.0 / (1u64 << 53) as f64);
+    loop {
+        let (x, y) = (2.0 * next() - 1.0, 2.0 * next() - 1.0);
+        let square = x * x + y * y;
+        if square < 1.0 && square != 0.0 {
+            return (x * (-2.0 * square.ln() / square).sqrt()) as f32;
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -409,5 +454,20 @@ mod tests {
             }
         }
         println!("worst: {worst:?}");
+    }
+
+    #[test]
+    fn the_wind_is_new_each_day_and_stills_below_the_sea() {
+        let weather = Weather::new(3);
+        let mut calendar = Calendar::new(60);
+        let mut days = Vec::new();
+        for _ in 0..50 {
+            let [x, z] = weather.wind(&ColumnClimate::MILD, 100, &calendar);
+            assert!(x.hypot(z) <= 1.0001);
+            assert_eq!(weather.wind(&ColumnClimate::MILD, 40, &calendar), [0.0; 2]);
+            days.push([x, z]);
+            calendar.skip_days(1);
+        }
+        assert!(days.windows(2).all(|pair| pair[0] != pair[1]));
     }
 }

@@ -437,6 +437,26 @@ fn enter(cells: &mut impl Cells, queue: &mut FlowQueue, cell: Cell, down: bool, 
 fn put(cells: &mut impl Cells, queue: &mut FlowQueue, cell: Cell, block: BlockId) {
     cells.set(cell, block);
     disturbed(cells, queue, cell);
+    drop_unsupported(cells, queue, Direction::Up.step(cell));
+}
+
+/// Takes away what's in a cell if it can't be there over what's now below it
+/// ([`BlockId::rests_on`]): a lily whose water has drained, or the top of a tall plant
+/// whose bottom was washed away. It leaves any water it held, and drops nothing, as what
+/// water washes away doesn't.
+///
+/// * `cells`: The world.
+/// * `queue`: The queue.
+/// * `cell`: The cell to check.
+pub fn drop_unsupported(cells: &mut impl Cells, queue: &mut FlowQueue, cell: Cell) {
+    let below = cells.block(Direction::Down.step(cell));
+    let (Some(block), Some(below)) = (cells.block(cell), below) else {
+        return;
+    };
+    if !block.rests_on(below) {
+        let left = cells.held(cell).map_or(BlockId::Air, BlockId::Water);
+        put(cells, queue, cell, left);
+    }
 }
 
 /// Tells a cell that has just changed, and the six round it: any lava among them that touches
@@ -478,6 +498,7 @@ fn touches_water(cells: &impl Cells, cell: Cell) -> bool {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+    use worldgen::plants::{Half, Plant, TallPlant};
 
     const WATER: BlockId = BlockId::Water(Fluid::Fresh);
     const SALT: BlockId = BlockId::Water(Fluid::Salt);
@@ -554,6 +575,27 @@ mod tests {
             }
             panic!("still flowing");
         }
+    }
+
+    #[test]
+    fn water_takes_both_halves_of_a_tall_plant() {
+        let dry = TallPlant::ALL.into_iter().find(|p| p.holds().is_none());
+        let plant = |half| BlockId::TallPlant(dry.unwrap(), half);
+        let mut tank = Tank::with(&[
+            ([1, 1, 0], plant(Half::Lower)),
+            ([1, 2, 0], plant(Half::Upper)),
+        ]);
+        tank.put([0, 1, 0], WATER);
+        tank.settle();
+        assert_eq!(tank.at([1, 2, 0]), BlockId::Air, "no top left hanging");
+    }
+
+    #[test]
+    fn a_lily_goes_when_its_water_does() {
+        let lily = BlockId::Plant(Plant::Duckweed);
+        let mut tank = Tank::with(&[([0, 1, 0], WATER), ([0, 2, 0], lily)]);
+        tank.put([0, 1, 0], BlockId::Air);
+        assert_eq!(tank.at([0, 2, 0]), BlockId::Air);
     }
 
     #[test]

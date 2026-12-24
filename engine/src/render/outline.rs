@@ -1,15 +1,23 @@
 //! Draws the wireframe around the targeted block. Owns its pipeline and one small
-//! vertex buffer; knows nothing about the world, only a block position.
+//! vertex buffer; knows nothing about the world, only the faces of a block.
 
-use crate::{render::depth::DEPTH_FORMAT, ui::outline::outline_vertices};
+use wgpu::util::DeviceExt;
 
-const VERTEX_COUNT: u32 = 24; // 12 edges x 2 ends
+use crate::{
+    render::depth::DEPTH_FORMAT, ui::outline::outline_vertices, world::snapshot::ShapeQuad,
+};
+
 const ATTRIBS: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![0 => Float32x3];
 
 pub struct OutlineRenderer {
     pipeline: wgpu::RenderPipeline,
-    vertex_buffer: wgpu::Buffer,
-    visible: bool,
+    /// The lines and how many vertices they are, or `None` when there's no outline. Made
+    /// again only when the shape changes, which is rarely.
+    lines: Option<(wgpu::Buffer, u32)>,
+    /// The shape the lines are round.
+    shape: Vec<ShapeQuad>,
+    /// Each texture layer's visible pixels (`TextureData::opaque_bounds`).
+    bounds: Vec<[f32; 4]>,
 }
 
 impl OutlineRenderer {
@@ -17,6 +25,7 @@ impl OutlineRenderer {
         device: &wgpu::Device,
         camera_layout: &wgpu::BindGroupLayout,
         colour_format: wgpu::TextureFormat,
+        bounds: Vec<[f32; 4]>,
     ) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Outline Shader"),
@@ -79,40 +88,42 @@ impl OutlineRenderer {
             cache: None,
         });
 
-        let vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Outline Vertex Buffer"),
-            size: VERTEX_COUNT as u64 * std::mem::size_of::<[f32; 3]>() as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
         Self {
             pipeline,
-            vertex_buffer,
-            visible: false,
+            lines: None,
+            shape: Vec::new(),
+            bounds,
         }
     }
 
-    /// Call once a frame, before drawing: where the outline goes, or None to hide it.
-    pub fn set_target(&mut self, queue: &wgpu::Queue, target: Option<[i32; 3]>) {
-        self.visible = target.is_some();
-        if let Some(block) = target {
-            queue.write_buffer(
-                &self.vertex_buffer,
-                0,
-                bytemuck::cast_slice(&outline_vertices(block)),
-            );
+    /// Call once a frame, before drawing: the faces of the block to outline, or none to
+    /// hide it.
+    pub fn set_target(&mut self, device: &wgpu::Device, shape: &[ShapeQuad]) {
+        if self.shape == shape {
+            return;
         }
+        self.shape = shape.to_vec();
+        let bounds = |layer: u32| self.bounds[layer as usize];
+        let vertices = outline_vertices(shape, bounds);
+        // A buffer can't be empty.
+        self.lines = (!vertices.is_empty()).then(|| {
+            let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("Outline Vertex Buffer"),
+                contents: bytemuck::cast_slice(&vertices),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+            (buffer, vertices.len() as u32)
+        });
     }
 
     /// Draws inside the main render pass, after the chunks.
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, camera: &wgpu::BindGroup) {
-        if !self.visible {
+        let Some((buffer, count)) = &self.lines else {
             return;
-        }
+        };
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, camera, &[]);
-        pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
-        pass.draw(0..VERTEX_COUNT, 0..1);
+        pass.set_vertex_buffer(0, buffer.slice(..));
+        pass.draw(0..*count, 0..1);
     }
 }
