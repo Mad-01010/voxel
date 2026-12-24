@@ -124,6 +124,17 @@ pub struct HudSnapshot {
     pub counts: bool,
     /// The box about the block looked at, or `None` if none is.
     pub tooltip: Option<Tooltip>,
+    /// The passing message over the hotbar, or `None` if there's none.
+    pub status: Option<StatusMessage>,
+}
+
+/// A message shown for a moment over the hotbar.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StatusMessage {
+    /// What it says.
+    pub text: &'static str,
+    /// How solid it is, 0 to 1: it fades out at the end.
+    pub opacity: f32,
 }
 
 /// What the tooltip says about the block looked at.

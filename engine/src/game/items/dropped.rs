@@ -6,7 +6,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     blocks::{BlockId, Model},
-    game::items::{Hotbar, ItemStack, MAX_STACK},
+    game::{
+        items::{Hotbar, ItemStack, MAX_STACK},
+        physics::river_current,
+    },
+    world::flow::TICKS_PER_SECOND,
 };
 
 /// Ticks before what a broken block dropped can be picked up (Minecraft's).
@@ -26,6 +30,8 @@ const WATER_DRAG: f32 = 0.8;
 const FRICTION: f32 = 0.55;
 /// How fast an item rises in water, blocks a tick a tick.
 const BUOYANCY: f32 = 0.01;
+/// How much of the gap to a river's speed an item closes each tick.
+const CURRENT_PULL: f32 = 0.2;
 /// How far an item's middle sits above what it rests on.
 const REST: f32 = 0.125;
 /// How near two stacks of one item must be to become one.
@@ -182,6 +188,17 @@ fn step(item: &mut DroppedItem, block: &impl Fn([i32; 3]) -> Option<BlockId>) {
     } else {
         item.velocity[1] -= GRAVITY;
     }
+    // A floating item bobs just out of the water, so feel for a river under it too.
+    let [x, y, z] = item.position;
+    let current = [[x, y, z], [x, y - 2.0 * REST, z]]
+        .into_iter()
+        .find_map(|p| block(cell(p)).and_then(river_current));
+    if let Some(current) = current {
+        for (axis, speed) in [0, 2].into_iter().zip(current) {
+            let per_tick = speed / TICKS_PER_SECOND as f32;
+            item.velocity[axis] += (per_tick - item.velocity[axis]) * CURRENT_PULL;
+        }
+    }
     let mut grounded = false;
     for axis in [1, 0, 2] {
         let mut next = item.position;
@@ -202,8 +219,13 @@ fn step(item: &mut DroppedItem, block: &impl Fn([i32; 3]) -> Option<BlockId>) {
         }
     }
     let drag = if wet { WATER_DRAG } else { AIR_DRAG };
-    item.velocity = item.velocity.map(|v| v * drag);
-    if grounded {
+    item.velocity[1] *= drag;
+    // A river sets the speed along the ground itself.
+    if current.is_none() {
+        item.velocity[0] *= drag;
+        item.velocity[2] *= drag;
+    }
+    if grounded && current.is_none() {
         item.velocity[0] *= FRICTION;
         item.velocity[2] *= FRICTION;
     }
@@ -212,7 +234,7 @@ fn step(item: &mut DroppedItem, block: &impl Fn([i32; 3]) -> Option<BlockId>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use worldgen::fluid::Fluid;
+    use worldgen::{flow::Flow, fluid::Fluid};
 
     /// Stone below y 10, air above, everything loaded.
     fn floor(cell: [i32; 3]) -> Option<BlockId> {
@@ -269,6 +291,25 @@ mod tests {
             items.tick(water, AWAY, &mut Hotbar::default());
         }
         assert!((items.all()[0].position[1] - 8.0).abs() < 0.3);
+    }
+
+    #[test]
+    fn a_river_carries_an_item_along() {
+        let river = |c: [i32; 3]| {
+            Some(match c[1] {
+                ..0 => BlockId::Stone,
+                0..8 => BlockId::Water(Fluid::River(Flow::E)),
+                _ => BlockId::Air,
+            })
+        };
+        let mut items = DroppedItems::default();
+        items.spawn(DroppedItem::new(stone(1), [0.5, 7.8, 0.5], [0.0; 3], 0));
+        for _ in 0..100 {
+            items.tick(river, AWAY, &mut Hotbar::default());
+        }
+        // Five seconds at 5 blocks a second, less the time taken to get going.
+        let x = items.all()[0].position[0];
+        assert!((21.0..26.0).contains(&x), "{x}");
     }
 
     #[test]

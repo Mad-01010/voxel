@@ -1,5 +1,5 @@
 //! Draws lines of text in the top-left corner of the screen, for the F3 debug screen, and
-//! one more line wherever it's asked for (the tooltip's name), using glyphon (which lays text out with cosmic-text and draws the glyphs from a
+//! other lines wherever they're asked for (the tooltip's name, the status message), using glyphon (which lays text out with cosmic-text and draws the glyphs from a
 //! texture atlas it fills as new ones are needed).
 //!
 //! Takes plain strings and knows nothing about what they say: it must not depend on
@@ -44,6 +44,15 @@ fn font_database() -> fontdb::Database {
     db
 }
 
+/// A colour made more see-through.
+///
+/// * `colour`: The colour.
+/// * `opacity`: How much of its alpha to keep, 0 to 1.
+fn faded(colour: Color, opacity: f32) -> Color {
+    let alpha = (f32::from(colour.a()) * opacity) as u8;
+    Color::rgba(colour.r(), colour.g(), colour.b(), alpha)
+}
+
 /// A line of text somewhere of its own.
 #[derive(Clone, Copy, Debug)]
 pub struct Label<'a> {
@@ -53,7 +62,12 @@ pub struct Label<'a> {
     pub at: [f32; 2],
     /// Its text size, in physical pixels.
     pub size: f32,
+    /// How solid it is, 0 to 1.
+    pub opacity: f32,
 }
+
+/// How many [`Label`]s can be on screen at once.
+pub const LABELS: usize = 2;
 
 /// The glyphon state for drawing the debug text, and the text it last laid out.
 pub struct TextRenderer {
@@ -71,9 +85,8 @@ pub struct TextRenderer {
     buffer: Buffer,
     /// The text `buffer` holds, so it's only laid out again when it changes.
     text: String,
-    /// The label's line, and what it holds.
-    label: Buffer,
-    label_text: String,
+    /// Each label's laid-out line, and what it holds.
+    labels: [(Buffer, String); LABELS],
 }
 
 impl TextRenderer {
@@ -110,11 +123,15 @@ impl TextRenderer {
         let mut buffer = Buffer::new(&mut font_system, Metrics::new(FONT_SIZE, LINE_HEIGHT));
         // No width or height: lines never wrap and nothing is cut off.
         buffer.set_size(None, None);
-        let mut label = Buffer::new(&mut font_system, Metrics::new(FONT_SIZE, LINE_HEIGHT));
-        label.set_size(None, None);
+        // `from_fn` builds an array by calling a closure once per element: `Buffer` isn't
+        // `Copy`, so `[value; 2]` wouldn't do.
+        let labels = std::array::from_fn(|_| {
+            let mut label = Buffer::new(&mut font_system, Metrics::new(FONT_SIZE, LINE_HEIGHT));
+            label.set_size(None, None);
+            (label, String::new())
+        });
         Self {
-            label,
-            label_text: String::new(),
+            labels,
             font_system,
             swash_cache: SwashCache::new(),
             viewport,
@@ -135,7 +152,7 @@ impl TextRenderer {
     /// * `screen`: The window size in physical pixels, as (width, height).
     /// * `scale`: Physical pixels per logical pixel (the window's scale factor).
     /// * `lines`: The text, one string per line, top to bottom.
-    /// * `label`: A line to draw elsewhere, if any.
+    /// * `labels`: Lines to draw elsewhere; `None` for a slot not in use.
     pub fn prepare(
         &mut self,
         device: &wgpu::Device,
@@ -143,7 +160,7 @@ impl TextRenderer {
         screen: (u32, u32),
         scale: f32,
         lines: &[String],
-        label: Option<Label<'_>>,
+        labels: [Option<Label<'_>>; LABELS],
     ) {
         self.viewport.update(
             queue,
@@ -166,17 +183,19 @@ impl TextRenderer {
             self.text = text;
         }
 
-        if let Some(label) = label
-            && label.text != self.label_text
-        {
-            self.label.set_text(
-                label.text,
-                &Attrs::new().family(Family::Name(FONT_FAMILY)),
-                Shaping::Basic,
-                None,
-            );
-            self.label.shape_until_scroll(&mut self.font_system, false);
-            self.label_text = label.text.to_owned();
+        for ((buffer, held), label) in self.labels.iter_mut().zip(labels) {
+            if let Some(label) = label
+                && label.text != held.as_str()
+            {
+                buffer.set_text(
+                    label.text,
+                    &Attrs::new().family(Family::Name(FONT_FAMILY)),
+                    Shaping::Basic,
+                    None,
+                );
+                buffer.shape_until_scroll(&mut self.font_system, false);
+                *held = label.text.to_owned();
+            }
         }
 
         // The shadow first, so the text is drawn over it.
@@ -194,16 +213,22 @@ impl TextRenderer {
         } else {
             vec![area(SHADOW_OFFSET, SHADOW_COLOUR), area(0.0, TEXT_COLOUR)]
         };
-        if let Some(label) = label {
+        // Skip the empty slots, keeping each label with its own buffer.
+        for ((buffer, _), label) in self
+            .labels
+            .iter()
+            .zip(labels)
+            .filter_map(|(held, label)| Some((held, label?)))
+        {
             // The buffer is laid out at the debug text's size and scaled to the label's.
             let scale = label.size / FONT_SIZE;
             let area = |offset: f32, colour: Color| TextArea {
-                buffer: &self.label,
+                buffer,
                 left: label.at[0] + offset * scale,
                 top: label.at[1] + offset * scale,
                 scale,
                 bounds: TextBounds::default(),
-                default_color: colour,
+                default_color: faded(colour, label.opacity),
                 custom_glyphs: &[],
             };
             areas.push(area(SHADOW_OFFSET, SHADOW_COLOUR));

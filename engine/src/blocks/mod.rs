@@ -7,6 +7,7 @@
 //! Nothing here knows about chunks, meshing or wgpu.
 
 pub mod appearance;
+pub mod collision;
 pub mod display;
 pub mod hardness;
 pub mod liquid;

@@ -1105,8 +1105,10 @@ Done recently:
 
 - **Items, drops and gamemodes** done (`engine/src/game/items/`; an item is a `BlockId`).
   `Hotbar`: nine `ItemStack`s of up to 64; a new game starts with nothing. Survival: breaking
-  drops items, placing uses them up. **Creative** (G, saved): no drops, stacks don't run out,
-  middle click picks the block looked at. Breaking still takes its time in creative. Q throws
+  drops items, placing uses them up. **Creative** (G, saved): blocks break at once (the 0.25 s delay when holding stays), no drops, double-tap Space
+flies, stacks don't run out,
+  middle click picks the block looked at. A switch shows a fading message over the hotbar (`game/status.rs`, `ui/status.rs`; `TextRenderer`
+draws up to `LABELS` labels). Q throws
   one of the selected stack, left Ctrl+Q all of it. `drops.rs`: JSON rules, first match wins,
   a block no rule matches drops itself; the built-in ones (`engine/assets/drops.json`) follow
   TFC's `loot_table/blocks` for a bare hand (so plants give nothing), and a player's own
@@ -1150,6 +1152,21 @@ Done recently:
   the tool in hand only if the block needs one and it qualifies (`items::needed_tool`,
   `None` until there are tools). The name is `TextRenderer`'s one `Label`. There
   are no tools yet, so the answer doesn't depend on what's held.
+
+- **Collisions and walking** done. `blocks/collision.rs`: `BlockId::collision_boxes`
+  (TFC's `getCollisionShape`s: leaves, loose things and most plants are walked through; snow
+  piles are a layer lower than drawn; spikes, krummholz, branches, saguaro, bamboo, tree ferns and
+  cycads are posts or pipes). `game/physics.rs`: `move_body` sweeps a box an axis at a time, steps
+  up 0.6, and treats unloaded cells as solid. `game/player.rs`: Minecraft 1.13+ movement: sprint
+  (left Ctrl or double-tap W), crouch (Shift: 1.5 tall, won't walk off edges), swimming (sprint in
+  water lies flat, steers by look, crawls through 1-block gaps; Space climbs out), and in creative a
+  double tap of Space flies (30 blocks/s, through blocks: a departure, for looking round). River
+  water carries the player and dropped items at `RIVER_SPEED` 5 blocks/s (departure: TFC pushes
+  gently) and there's no sprinting in it. `Camera` is the eye; `world.json` keeps the standing eye
+  and `flying`.
+  Departures: powder snow is solid; bamboo isn't offset; no snow slab on krummholz. Not yet:
+  TFC's slowing (`ISlowEntities`: leaves, fallen leaves, vines...), cactus hurting, fall damage,
+  flowing (non-river) water pushing, the raycast against boxes.
 
 ## Worldgen still to do
 

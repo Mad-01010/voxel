@@ -31,6 +31,9 @@ pub struct SavedGame {
     /// Survival or creative. Games saved before there were items have none of these three.
     #[serde(default)]
     pub mode: GameMode,
+    /// Whether the player was flying.
+    #[serde(default)]
+    pub flying: bool,
     /// What the player carries.
     #[serde(default)]
     pub hotbar: Hotbar,

@@ -3,7 +3,10 @@ pub mod camera;
 pub mod debug;
 pub mod items;
 pub mod particles;
+pub mod physics;
+pub mod player;
 pub mod save;
+pub mod status;
 pub mod weather;
 
 use std::path::PathBuf;
@@ -26,7 +29,9 @@ use crate::{
         needed_tool,
     },
     game::particles::{Conditions, Particles},
+    game::player::{Intent, Player},
     game::save::SavedGame,
+    game::status::Status,
     game::weather::{LocalWeather, cloud_over, dim},
     platform::WindowInfo,
     platform::app::STEPS_PER_SECOND,
@@ -44,8 +49,6 @@ use crate::{
     world::{LOAD_RADIUS, Submersion, World},
 };
 
-/// Camera movement speed, in blocks per second.
-const MOVE_SPEED: f32 = 30.0;
 /// Camera turn rate, in radians per unit of raw mouse movement.
 const LOOK_SENSITIVITY: f32 = 0.0025;
 
@@ -127,8 +130,10 @@ fn section_bounds(pos: SectionPos) -> ([f32; 3], [f32; 3]) {
 /// Knows nothing about wgpu: the renderer only ever sees the snapshots and mesh
 /// updates it produces.
 pub struct Game {
-    /// The player's view. There is no separate body yet: the camera is the player.
+    /// The player's view. It's at the eye of the player's body.
     camera: Camera,
+    /// How the body under the camera is moving.
+    player: Player,
     /// The world: blocks, and everything that loads, lights and meshes them.
     world: World,
     /// The world's seed.
@@ -139,6 +144,8 @@ pub struct Game {
     hotbar: Hotbar,
     /// Survival or creative.
     mode: GameMode,
+    /// The passing message over the hotbar.
+    status: Status,
     /// The items lying about.
     items: DroppedItems,
     /// What breaking blocks gives.
@@ -210,13 +217,17 @@ impl Game {
             camera.position.y = ground.max(127) as f32 + 3.0;
         }
 
+        let player = Player::new(saved.as_ref().is_some_and(|saved| saved.flying));
+
         Self {
             camera,
+            player,
             world,
             seed,
             wants_capture: true,
             hotbar: saved.as_ref().map(|saved| saved.hotbar).unwrap_or_default(),
             mode: saved.as_ref().map(|saved| saved.mode).unwrap_or_default(),
+            status: Status::default(),
             items: DroppedItems::restore(
                 saved
                     .as_ref()
@@ -248,11 +259,12 @@ impl Game {
         let saved = SavedGame {
             seed: self.seed,
             calendar: self.calendar,
-            eye: self.camera.position.into(),
+            eye: self.player.standing_eye(self.camera.position.into()),
             yaw: self.camera.yaw,
             pitch: self.camera.pitch,
             selected: self.selected,
             mode: self.mode,
+            flying: self.player.flying,
             hotbar: self.hotbar,
             items: self.items.all().to_vec(),
         };
@@ -362,6 +374,15 @@ impl Game {
         }
     }
 
+    /// Switches between survival and creative, and says which it is now.
+    fn switch_mode(&mut self) {
+        self.mode = self.mode.toggled();
+        self.status.show(match self.mode {
+            GameMode::Survival => "Survival mode",
+            GameMode::Creative => "Creative mode",
+        });
+    }
+
     /// What the player is aiming at, and how long it takes to break with the tool in hand.
     ///
     /// Returns `None` if nothing loaded is in reach.
@@ -371,7 +392,11 @@ impl Game {
         Some(Aim {
             cell: hit.block,
             block,
-            seconds: block.break_cost().map(|cost| self.tool.seconds_for(cost)),
+            // Creative breaks anything breakable at once.
+            seconds: block.break_cost().map(|cost| match self.mode {
+                GameMode::Survival => self.tool.seconds_for(cost),
+                GameMode::Creative => 0.0,
+            }),
         })
     }
 
@@ -439,7 +464,7 @@ impl Game {
     /// Places the selected block against the face of the targeted block.
     ///
     /// Does nothing if nothing is in reach, if the space isn't loaded and open (air, water or lava), if
-    /// it's the cell the camera is in, or if the world can't take the edit this frame
+    /// the block would be inside the player's body, or if the world can't take the edit this frame
     /// (see [`World::set_block`]).
     fn place_block(&mut self) {
         let Some(hit) = self.target() else { return };
@@ -463,13 +488,9 @@ impl Game {
         if !self.world.block(cell).is_some_and(open) {
             return;
         }
-        let eye = self.camera.position;
-        if cell
-            == [
-                eye.x.floor() as i32,
-                eye.y.floor() as i32,
-                eye.z.floor() as i32,
-            ]
+        if self
+            .player
+            .would_be_inside(self.camera.position.into(), cell, block)
         {
             return;
         }
@@ -531,7 +552,11 @@ impl Game {
         gpu: GpuStats,
     ) -> FrameSnapshot {
         let aspect = window.size.0 as f32 / window.size.1 as f32;
-        let view_proj = self.camera.view_proj(aspect);
+        // Drawn from a copy, so easing the view doesn't move the player.
+        let mut view = self.camera;
+        view.position.y += self.player.view_offset();
+        view.fovy *= self.player.view_widening();
+        let view_proj = view.view_proj(aspect);
         let frustum = Frustum::from_view_proj(view_proj);
         let visible_sections: Vec<SectionPos> = self
             .world
@@ -571,6 +596,7 @@ impl Game {
                 selected: self.selected,
                 counts: self.mode == GameMode::Survival,
                 tooltip: self.tooltip(),
+                status: self.status.current(),
             },
             items: self.item_sprites(),
             eye: self.camera.position.into(),
@@ -592,7 +618,7 @@ impl Game {
             item,
             name: display_name(item),
             tool: needed_tool(self.selected_block(), block),
-            gives: self.drops.gives(block),
+            gives: self.mode == GameMode::Survival && self.drops.gives(block),
         })
     }
 
@@ -734,7 +760,7 @@ impl Game {
         }
         if self.wants_capture {
             if input.key_pressed(Key::G) {
-                self.mode = self.mode.toggled();
+                self.switch_mode();
             }
             if input.key_pressed(Key::Q) {
                 self.throw(input.key_down(Key::LControl));
@@ -744,15 +770,9 @@ impl Game {
             }
         }
         self.update_breaking(input, dt, can_edit);
+        self.status.tick(dt);
 
-        let forward = axis(input, Key::W, Key::S);
-        let strafe = axis(input, Key::D, Key::A);
-        let rise = axis(input, Key::Space, Key::LShift);
-
-        let (s, c) = self.camera.yaw.sin_cos();
-        self.camera.position[0] += (forward * s + strafe * c) * MOVE_SPEED * dt;
-        self.camera.position[2] += (-forward * c + strafe * s) * MOVE_SPEED * dt;
-        self.camera.position[1] += rise * MOVE_SPEED * dt;
+        self.move_player(input, dt);
 
         let step = if input.key_down(Key::T) {
             FAST_FORWARD
@@ -785,6 +805,40 @@ impl Game {
         if input.key_pressed(Key::Y) {
             self.calendar.skip_days(self.calendar.days_in_month());
         }
+    }
+
+    /// Walks, falls or flies the player by one step, and takes the camera with it.
+    ///
+    /// * `input`: The input state for this step.
+    /// * `dt`: The length of the step, in seconds.
+    fn move_player(&mut self, input: &InputState, dt: f32) {
+        let forward = axis(input, Key::W, Key::S);
+        let strafe = axis(input, Key::D, Key::A);
+        let (s, c) = self.camera.yaw.sin_cos();
+        let walk = [forward * s + strafe * c, -forward * c + strafe * s];
+        // Two keys at once go no faster than one.
+        let length = walk[0].hypot(walk[1]).max(1.0);
+        let intent = Intent {
+            walk: walk.map(|v| v / length),
+            forward: forward > 0.0,
+            forward_pressed: input.key_pressed(Key::W),
+            look_up: self.camera.pitch.sin(),
+            jump: input.key_down(Key::Space),
+            jump_pressed: input.key_pressed(Key::Space),
+            sink: input.key_down(Key::LShift),
+            sprint: input.key_down(Key::LControl),
+        };
+        // `world` is borrowed on its own so the closure doesn't borrow all of `self`,
+        // which `self.player.step` needs to change part of.
+        let world = &self.world;
+        let eye = self.player.step(
+            self.camera.position.into(),
+            intent,
+            self.mode == GameMode::Creative,
+            dt,
+            |cell| world.block(cell),
+        );
+        self.camera.position = Point3::from(eye);
     }
 
     /// How far the moment is from the last game tick to the next, 0 to 1.
@@ -828,6 +882,7 @@ impl Game {
 mod tests {
     use super::*;
     use crate::blocks::hardness::Material;
+    use crate::game::player::{EYE_HEIGHT, FLY_SPEED};
     use crate::world::chunk::Chunk;
     use crate::world::save::tests::Folder;
     use std::f32::consts::FRAC_PI_2;
@@ -899,7 +954,7 @@ mod tests {
     /// A game looking straight down at a stone floor three blocks below.
     fn over_stone() -> (Game, [i32; 3]) {
         let mut game = Game::new(None);
-        game.camera.position = Point3::new(8.5, 203.0, 8.5);
+        game.camera.position = Point3::new(8.5, 203.7, 8.5);
         game.camera.pitch = -1.55;
         let cell = [8, 200, 8];
         for x in 6..11 {
@@ -932,6 +987,35 @@ mod tests {
             game.break_block();
             assert_eq!(game.world.block(cell), Some(BlockId::Air));
             assert_eq!(game.items.all().len(), dropped, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn creative_breaks_on_the_click() {
+        let mut game = flat_game(GROUND as f32 + 2.7);
+        game.mode = GameMode::Creative;
+        let mut input = InputState::default();
+        input.on_mouse_button(MouseButton::Left, true);
+        game.update(&input, 1.0 / 60.0);
+        assert_eq!(game.world.block(TOP), Some(BlockId::Air));
+        assert!(game.items.all().is_empty());
+    }
+
+    #[test]
+    fn g_switches_the_mode_and_says_so() {
+        let mut game = Game::new(None);
+        let mut input = holding(&[Key::G]);
+        for (mode, says) in [
+            (GameMode::Creative, "Creative mode"),
+            (GameMode::Survival, "Survival mode"),
+        ] {
+            game.update(&input, 1.0 / 60.0);
+            assert_eq!(game.mode, mode);
+            assert_eq!(game.status.current().map(|m| m.text), Some(says));
+            input.end_tick();
+            input.on_key(Key::G, false);
+            input.end_tick();
+            input.on_key(Key::G, true);
         }
     }
 
@@ -971,7 +1055,7 @@ mod tests {
         assert_eq!(game.hotbar.0[0].map(|s| s.count), Some(2), "none used up");
 
         // On the floor it goes, and leaves when the floor does.
-        game.camera.position = Point3::new(8.5, 203.0, 8.5);
+        game.camera.position = Point3::new(8.5, 203.7, 8.5);
         game.camera.pitch = -1.55;
         game.place_block();
         let above = [cell[0], cell[1] + 1, cell[2]];
@@ -1055,9 +1139,18 @@ mod tests {
 
     // Movement and looking
 
+    /// A creative player flying high over the world, clear of everything.
+    fn flying_game() -> Game {
+        let mut game = Game::new(None);
+        game.mode = GameMode::Creative;
+        game.player.flying = true;
+        game.camera.position.y = 350.0;
+        game
+    }
+
     #[test]
     fn w_held_moves_forward() {
-        let mut game = Game::new(None);
+        let mut game = flying_game();
         let start_z = game.camera.position[2];
         game.update(&holding(&[Key::W]), 0.1);
         assert!(game.camera.position[2] < start_z);
@@ -1065,7 +1158,7 @@ mod tests {
 
     #[test]
     fn d_held_strafes_right() {
-        let mut game = Game::new(None);
+        let mut game = flying_game();
         let start_x = game.camera.position[0];
         game.update(&holding(&[Key::D]), 0.1);
         assert!(game.camera.position[0] > start_x);
@@ -1073,24 +1166,41 @@ mod tests {
 
     #[test]
     fn forward_follows_the_camera_yaw() {
-        let mut game = Game::new(None);
+        let mut game = flying_game();
         game.camera.yaw = FRAC_PI_2; // facing +x
         let start = game.camera.position;
         game.update(&holding(&[Key::W]), 0.1);
-        assert!((game.camera.position.x - start.x - MOVE_SPEED * 0.1).abs() < 1e-4);
+        assert!((game.camera.position.x - start.x - FLY_SPEED * 0.1).abs() < 1e-4);
         assert!((game.camera.position.z - start.z).abs() < 1e-4);
     }
 
     #[test]
-    fn space_rises_and_shift_sinks() {
-        let mut game = Game::new(None);
-        let start_y = game.camera.position.y;
-        game.update(&holding(&[Key::Space]), 0.1);
-        assert!(game.camera.position.y > start_y);
+    fn going_diagonally_is_no_faster() {
+        let mut game = flying_game();
+        let start = game.camera.position;
+        game.update(&holding(&[Key::W, Key::D]), 0.1);
+        let by = game.camera.position - start;
+        assert!((by.x.hypot(by.z) - FLY_SPEED * 0.1).abs() < 1e-4);
+    }
 
-        let mut game = Game::new(None);
+    #[test]
+    fn space_rises_and_shift_sinks_in_flight() {
+        let mut game = flying_game();
+        game.update(&holding(&[Key::Space]), 0.1);
+        assert!(game.camera.position.y > 350.0);
+
+        let mut game = flying_game();
         game.update(&holding(&[Key::LShift]), 0.1);
-        assert!(game.camera.position.y < start_y);
+        assert!(game.camera.position.y < 350.0);
+    }
+
+    #[test]
+    fn a_survival_player_falls_and_stands_on_the_ground() {
+        let mut game = flat_game(GROUND as f32 + 6.0);
+        for _ in 0..90 {
+            game.update(&InputState::default(), 1.0 / 60.0);
+        }
+        assert!((game.camera.position.y - (GROUND as f32 + EYE_HEIGHT)).abs() < 0.01);
     }
 
     #[test]
@@ -1272,7 +1382,7 @@ mod tests {
 
     #[test]
     fn target_is_the_block_below_and_its_top_face() {
-        let hit = flat_game(GROUND as f32 + 2.5)
+        let hit = flat_game(GROUND as f32 + 2.7)
             .target()
             .expect("ground in reach");
         assert_eq!(hit.block, TOP);
@@ -1286,14 +1396,14 @@ mod tests {
 
     #[test]
     fn break_turns_the_target_to_air() {
-        let mut game = flat_game(GROUND as f32 + 2.5);
+        let mut game = flat_game(GROUND as f32 + 2.7);
         game.break_block();
         assert_eq!(game.world.block(TOP), Some(BlockId::Air));
     }
 
     #[test]
     fn place_puts_the_selected_block_against_the_hit_face() {
-        let mut game = flat_game(GROUND as f32 + 2.5);
+        let mut game = flat_game(GROUND as f32 + 2.7);
         game.hotbar.0[1] = Some(ItemStack {
             item: BlockId::DIRT,
             count: 2,
@@ -1305,7 +1415,7 @@ mod tests {
 
     #[test]
     fn an_empty_slot_places_nothing() {
-        let mut game = flat_game(GROUND as f32 + 2.5);
+        let mut game = flat_game(GROUND as f32 + 2.7);
         game.hotbar.0[8] = None;
         game.selected = 8;
         game.place_block();
@@ -1321,7 +1431,7 @@ mod tests {
 
     #[test]
     fn the_click_that_recaptures_the_mouse_does_not_break_a_block() {
-        let mut game = flat_game(GROUND as f32 + 2.5);
+        let mut game = flat_game(GROUND as f32 + 2.7);
         game.tool = Tool::HAND.with_speed(Material::Stone, 1000.0);
         game.wants_capture = false;
         let mut input = InputState::default();
@@ -1341,7 +1451,7 @@ mod tests {
 
     #[test]
     fn stone_takes_time_to_break_by_hand_and_cracks_as_it_goes() {
-        let mut game = flat_game(GROUND as f32 + 2.5);
+        let mut game = flat_game(GROUND as f32 + 2.7);
         let mut input = InputState::default();
         input.on_mouse_button(MouseButton::Left, true);
         game.update(&input, 0.1);
@@ -1365,7 +1475,7 @@ mod tests {
 
     #[test]
     fn a_better_tool_breaks_faster() {
-        let mut game = flat_game(GROUND as f32 + 2.5);
+        let mut game = flat_game(GROUND as f32 + 2.7);
         game.tool = Tool::HAND.with_speed(Material::Stone, 5.0);
         let mut input = InputState::default();
         input.on_mouse_button(MouseButton::Left, true);
@@ -1378,7 +1488,7 @@ mod tests {
 
     #[test]
     fn letting_go_stops_the_breaking() {
-        let mut game = flat_game(GROUND as f32 + 2.5);
+        let mut game = flat_game(GROUND as f32 + 2.7);
         let mut input = InputState::default();
         input.on_mouse_button(MouseButton::Left, true);
         game.update(&input, 0.1);
@@ -1390,7 +1500,7 @@ mod tests {
 
     #[test]
     fn holding_on_from_the_click_that_recaptures_the_mouse_does_not_start_breaking() {
-        let mut game = flat_game(GROUND as f32 + 2.5);
+        let mut game = flat_game(GROUND as f32 + 2.7);
         game.wants_capture = false;
         let mut input = InputState::default();
         input.on_mouse_button(MouseButton::Left, true);

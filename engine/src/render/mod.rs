@@ -32,7 +32,7 @@ use crate::{
     render::text::{Label, TextRenderer},
     render::ui::UiRenderer,
     render::vertex::Vertex,
-    ui::{count_vertices, hud_vertices, tooltip},
+    ui::{count_vertices, hud_vertices, status, tooltip},
     world::chunk::{CHUNK_X, CHUNK_Y, CHUNK_Z, ChunkPos},
     world::snapshot::{FogSnapshot, FrameSnapshot, GpuStats, MeshUpdate},
     world::visibility::{SECTION_HEIGHT, SECTIONS, SectionPos},
@@ -1006,14 +1006,26 @@ impl Renderer {
             screen,
             snapshot.ui_scale,
             &snapshot.debug_lines,
-            snapshot.hud.tooltip.as_ref().map(|tip| {
-                let layout = tooltip::layout(screen, tip.name.len());
-                Label {
-                    text: &tip.name,
-                    at: layout.name,
-                    size: layout.text_size,
-                }
-            }),
+            [
+                snapshot.hud.tooltip.as_ref().map(|tip| {
+                    let layout = tooltip::layout(screen, tip.name.len());
+                    Label {
+                        text: &tip.name,
+                        at: layout.name,
+                        size: layout.text_size,
+                        opacity: 1.0,
+                    }
+                }),
+                snapshot.hud.status.map(|message| {
+                    let (at, size) = status::layout(screen, message.text.len());
+                    Label {
+                        text: message.text,
+                        at,
+                        size,
+                        opacity: message.opacity,
+                    }
+                }),
+            ],
         );
 
         let output = match self.surface.get_current_texture() {

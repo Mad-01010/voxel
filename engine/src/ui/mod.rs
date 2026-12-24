@@ -3,6 +3,7 @@
 
 pub mod crack;
 pub mod outline;
+pub mod status;
 pub mod tooltip;
 
 use crate::world::snapshot::HudSnapshot;
@@ -350,6 +351,7 @@ mod tests {
             selected,
             counts: true,
             tooltip: None,
+            status: None,
         }
     }
 

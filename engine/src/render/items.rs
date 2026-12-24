@@ -343,6 +343,7 @@ mod tests {
             selected: 0,
             counts: true,
             tooltip: None,
+            status: None,
         };
         let icons = hud_icons(&hud, (1920, 1080));
         assert_eq!(icons.len(), 1);

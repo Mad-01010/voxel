@@ -33,7 +33,8 @@ pub enum GameMode {
     /// Breaking drops items, and placing uses them up.
     #[default]
     Survival,
-    /// Breaking drops nothing, stacks don't run out, and the middle button picks blocks.
+    /// Blocks break at once and drop nothing, stacks don't run out, the middle button picks
+    /// blocks, and a double tap of Space flies.
     Creative,
 }
 
